@@ -390,7 +390,10 @@ class ProfileManager private constructor(context: Context) {
     /**
      * Merges remote profiles pulled from Supabase Cloud Sync with local profiles.
      */
-    fun mergeRemoteProfiles(remoteProfiles: List<com.euthopiar.core.sync.supabase.CloudUserProfile>) {
+    fun mergeRemoteProfiles(
+        remoteProfiles: List<com.euthopiar.core.sync.supabase.CloudUserProfile>,
+        allowRemotePinClear: Boolean = false
+    ) {
         if (remoteProfiles.isEmpty()) return
         val currentMap = _profiles.value.associateBy { it.id }.toMutableMap()
         val pendingDeleted = getPendingDeletedProfileIds()
@@ -418,7 +421,11 @@ class ProfileManager private constructor(context: Context) {
                 existing?.type ?: if (normId == "default_user") ProfileType.ADMIN else ProfileType.STANDARD
             }
             val resolvedAvatarId = remote.avatarId.ifBlank { existing?.avatarId ?: "avatar_1" }
-            val resolvedPinHash = remote.pinHash?.takeIf { it.isNotBlank() } ?: existing?.pinHash
+            val resolvedPinHash = if (allowRemotePinClear) {
+                remote.pinHash?.takeIf { it.isNotBlank() }
+            } else {
+                remote.pinHash?.takeIf { it.isNotBlank() } ?: existing?.pinHash
+            }
             currentMap[normId] = UserProfile(
                 id = normId,
                 name = remote.name.ifBlank { existing?.name ?: "Primary" },

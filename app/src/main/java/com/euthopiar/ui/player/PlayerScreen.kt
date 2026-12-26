@@ -337,7 +337,7 @@ fun PlayerScreen(
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.pause()
+                viewModel.onAppStoppedWhileVisible()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -757,7 +757,7 @@ fun PlayerScreen(
                                     uiState.showSkipOutro -> viewModel.skipOutro()
                                     uiState.showSkipIntro -> viewModel.skipIntro()
                                     uiState.resumeNotice != null -> {
-                                        viewModel.seekTo(0L)
+                                        viewModel.restartFromBeginning()
                                         viewModel.dismissResumeNotice()
                                     }
                                 }
@@ -831,50 +831,52 @@ fun PlayerScreen(
 
             // Layer 1: ExoPlayer Video Surface
             if (exoPlayer != null) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            this.player = exoPlayer
-                            useController = false
-                            setBackgroundColor(android.graphics.Color.BLACK)
-                            setShutterBackgroundColor(android.graphics.Color.BLACK)
-                            subtitleView?.visibility = android.view.View.GONE
-                            resizeMode = when (uiState.aspectRatioMode) {
+                key(uiState.playerInstanceVersion) {
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                this.player = exoPlayer
+                                useController = false
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                subtitleView?.visibility = android.view.View.GONE
+                                resizeMode = when (uiState.aspectRatioMode) {
+                                    AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    AspectRatioMode.FIXED_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                }
+                            }
+                        },
+                        update = { view ->
+                            if (view.player !== exoPlayer) {
+                                view.player = exoPlayer
+                            }
+                            if (view.subtitleView?.visibility != android.view.View.GONE) {
+                                view.subtitleView?.visibility = android.view.View.GONE
+                            }
+                            val targetResizeMode = when (uiState.aspectRatioMode) {
                                 AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 AspectRatioMode.FIXED_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                                 AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
                             }
-                        }
-                    },
-                    update = { view ->
-                        if (view.player !== exoPlayer) {
-                            view.player = exoPlayer
-                        }
-                        if (view.subtitleView?.visibility != android.view.View.GONE) {
-                            view.subtitleView?.visibility = android.view.View.GONE
-                        }
-                        val targetResizeMode = when (uiState.aspectRatioMode) {
-                            AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            AspectRatioMode.FIXED_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            AspectRatioMode.STRETCH -> AspectRatioFrameLayout.RESIZE_MODE_FILL
-                        }
-                        if (view.resizeMode != targetResizeMode) {
-                            view.resizeMode = targetResizeMode
-                        }
-                    },
-                    onRelease = { view ->
-                        view.player = null
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                        .graphicsLayer {
-                            scaleX = videoSurfaceScale
-                            scaleY = videoSurfaceScale
-                        }
-                )
+                            if (view.resizeMode != targetResizeMode) {
+                                view.resizeMode = targetResizeMode
+                            }
+                        },
+                        onRelease = { view ->
+                            view.player = null
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clipToBounds()
+                            .graphicsLayer {
+                                scaleX = videoSurfaceScale
+                                scaleY = videoSurfaceScale
+                            }
+                    )
+                }
             }
 
             // Slight 25% black dim when video is paused
@@ -1036,7 +1038,7 @@ fun PlayerScreen(
                         resumeNotice = if (!hideCornerPrompts) uiState.resumeNotice else null,
                         controlsVisible = uiState.controlsVisible && showTvHud,
                         onStartOver = {
-                            viewModel.seekTo(0L)
+                            viewModel.restartFromBeginning()
                             viewModel.dismissResumeNotice()
                         },
                         onDismiss = { viewModel.dismissResumeNotice() },

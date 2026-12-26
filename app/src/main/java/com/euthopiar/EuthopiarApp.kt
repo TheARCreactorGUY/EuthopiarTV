@@ -3,17 +3,17 @@ package com.euthopiar
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Build
 import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.SingletonImageLoader
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.allowHardware
 import coil3.request.bitmapConfig
-import coil3.request.crossfade
 import coil3.request.transitionFactory
 import coil3.size.Precision
-import coil3.transition.Transition
 import com.euthopiar.app.plugin.PluginRepositoryService
 import com.euthopiar.core.network.DohDns
 import com.euthopiar.core.registry.PluginRegistry
@@ -29,44 +29,93 @@ import okio.Path.Companion.toOkioPath
 import java.util.concurrent.TimeUnit
 
 class EuthopiarApp : Application(), SingletonImageLoader.Factory {
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
     override fun onCreate() {
         super.onCreate()
-        val prefs = getSharedPreferences("euthopiar_session", Context.MODE_PRIVATE)
-        val lastIndex = prefs.getInt("launch_session_index", 0)
-        val nextIndex = lastIndex + 1
-        prefs.edit().putInt("launch_session_index", nextIndex).apply()
-        AppSessionManager.initialize(nextIndex)
+        // Disable Compose Foundation 1.10.0 experimental ToolbarRequester context-menu path
+        // to prevent IllegalStateException("ToolbarRequester is not initialized.") during
+        // BasicTextField gesture cancellation / disposal (uses stable legacy TextToolbar).
+        try {
+            androidx.compose.foundation.ComposeFoundationFlags.isNewContextMenuEnabled = false
+        } catch (_: Throwable) {}
 
-        // Initialize 50MB HTTP disk cache and connection pool
-        DohDns.initHttpCache(cacheDir)
+        val isDebuggable = (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable) {
+            com.euthopiar.core.network.VaultCallTelemetry.enabled = true
+            try {
+                val filter = android.content.IntentFilter().apply {
+                    addAction("com.euthopiar.DEBUG_DUMP_CF_SPIKES")
+                    addAction("com.euthopiar.DEBUG_RESET_CF_SPIKES")
+                }
+                val receiver = object : android.content.BroadcastReceiver() {
+                    override fun onReceive(ctx: Context?, intent: android.content.Intent?) {
+                        when (intent?.action) {
+                            "com.euthopiar.DEBUG_DUMP_CF_SPIKES" ->
+                                com.euthopiar.core.network.VaultCallTelemetry.dumpSummary(
+                                    intent.getStringExtra("label") ?: "manual"
+                                )
+                            "com.euthopiar.DEBUG_RESET_CF_SPIKES" ->
+                                com.euthopiar.core.network.VaultCallTelemetry.reset(
+                                    intent.getStringExtra("label") ?: "manual"
+                                )
+                        }
+                    }
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("UnspecifiedRegisterReceiverFlag")
+                    registerReceiver(receiver, filter)
+                }
+            } catch (_: Throwable) {}
+        }
 
-        // Immediately pre-warm DNS in parallel for all critical metadata & image hosts on startup
-        DohDns.DEFAULT.prefetch(
-            "euthopiar-vault.sehgalvansh716.workers.dev",
-            "image.tmdb.org",
-            "api.themoviedb.org",
-            "graphql.anilist.co",
-            "www.omdbapi.com"
-        )
-
-        // Synchronously initialize JsPluginStorage, AddonRepository, and P2P engine instances
+        // Lightweight non-blocking reference wiring on main thread
+        com.euthopiar.core.util.TmdbBridge.initDiskCache(cacheDir)
+        com.euthopiar.core.util.TmdbMediaExtrasClient.initDiskCache(cacheDir)
+        com.euthopiar.core.util.TmdbBridge.configureStaticCatalog(com.euthopiar.core.BuildConfig.STATIC_CATALOG_BASE_URL)
         com.euthopiar.core.js.JsPluginStorage.getInstance(this)
         com.euthopiar.core.addons.AddonRepository.getInstance(this)
         com.euthopiar.core.p2p.P2pStreamingEngine.initialize(this)
-        com.euthopiar.core.p2p.P2pSettingsRepository.initialize(this)
         com.euthopiar.core.browser.HeadlessWebResolver.getInstance(this)
 
         val appScope = CoroutineScope(Dispatchers.IO)
 
-        // One-time update override: switch existing TV users to AMOLED Black (faster/less lag)
-        val migrationPrefs = getSharedPreferences("euthopiar_migrations", Context.MODE_PRIVATE)
-        if (!migrationPrefs.getBoolean("amoled_default_override_v044", false)) {
-            appScope.launch {
-                try {
+        // Offload blocking SharedPreferences, 50MB OkHttp disk cache creation, DNS prefetch,
+        // and P2P settings init off the cold-start UI thread
+        appScope.launch {
+            try {
+                val prefs = getSharedPreferences("euthopiar_session", Context.MODE_PRIVATE)
+                val nextIndex = prefs.getInt("launch_session_index", 0) + 1
+                prefs.edit().putInt("launch_session_index", nextIndex).apply()
+                AppSessionManager.initialize(nextIndex)
+            } catch (_: Exception) {}
+
+            try {
+                DohDns.initHttpCache(cacheDir)
+                DohDns.DEFAULT.prefetch(
+                    "catalog.nuvio.tv",
+                    "v3.sg.media-imdb.com",
+                    "euthopiar-vault.sehgalvansh716.workers.dev",
+                    "thearcreactorguy.github.io",
+                    "image.tmdb.org",
+                    "api.themoviedb.org",
+                    "graphql.anilist.co"
+                )
+            } catch (_: Exception) {}
+
+            try {
+                com.euthopiar.core.p2p.P2pSettingsRepository.initialize(this@EuthopiarApp)
+            } catch (_: Exception) {}
+
+            // One-time update override: switch existing TV users to AMOLED Black (faster/less lag)
+            try {
+                val migrationPrefs = getSharedPreferences("euthopiar_migrations", Context.MODE_PRIVATE)
+                if (!migrationPrefs.getBoolean("amoled_default_override_v044", false)) {
                     PreferencesRepository.getInstance(this@EuthopiarApp).setAmoledMode(true)
                     migrationPrefs.edit().putBoolean("amoled_default_override_v044", true).apply()
-                } catch (_: Exception) {}
-            }
+                }
+            } catch (_: Exception) {}
         }
 
         // Critical startup path: initialize plugins, restore active provider, and start TV Companion immediately
@@ -233,7 +282,14 @@ class EuthopiarApp : Application(), SingletonImageLoader.Factory {
                     .maxSizeBytes(com.euthopiar.data.cache.AppCacheManager.getCoilDiskCacheCapBytes(this))
                     .build()
             }
-            .bitmapConfig(Bitmap.Config.HARDWARE)
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    allowHardware(true)
+                } else {
+                    bitmapConfig(Bitmap.Config.ARGB_8888)
+                    allowHardware(false)
+                }
+            }
             .precision(Precision.INEXACT)
             .transitionFactory(NetworkOnlyCrossfadeFactory(180))
             .build()

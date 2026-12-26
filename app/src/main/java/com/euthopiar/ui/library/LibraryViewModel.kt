@@ -270,8 +270,8 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
         val allStatuses = fromWatchlist + fromHistoryOnly
 
-        val allMediaIds = watchlistMediaIds + histories.map { it.mediaId }.toSet()
-        val favoritesCount = favoriteIds.count { it in allMediaIds }.coerceAtLeast(favoriteIds.size)
+        val allMediaIds = watchlistMediaIds + histories.map { it.mediaId }.toSet() + downloadsList.map { it.mediaId }.toSet()
+        val favoritesCount = favoriteIds.count { it in allMediaIds }
 
         mapOf(
             LibraryFilter.ALL to allStatuses.size,
@@ -633,10 +633,15 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         removeGroupFromCurrentFilter(listOf(item))
     }
 
-    fun removeGroupFromCurrentFilter(itemsToRemove: List<LibraryItem>): Job {
+    fun removeGroupFromCurrentFilter(itemsToRemove: List<LibraryItem>): Job =
+        removeGroupForFilter(itemsToRemove, _selectedFilter.value)
+
+    private fun removeGroupForFilter(
+        itemsToRemove: List<LibraryItem>,
+        filter: LibraryFilter
+    ): Job {
         if (itemsToRemove.isEmpty()) return Job().apply { complete() }
         return viewModelScope.launch {
-            val filter = _selectedFilter.value
             val mediaIds = itemsToRemove.map { it.mediaId }.distinct()
             val historyIds = itemsToRemove.map { it.id }.distinct()
 
@@ -690,15 +695,18 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun removeFromCurrentFilterWithUndo(
+    private data class RemovalUndoPayload(
+        val removedItemIds: Set<String>,
+        val watchlistSnapshots: List<com.euthopiar.data.local.WatchlistEntity>,
+        val historySnapshots: List<com.euthopiar.data.local.PlaybackHistoryEntity>,
+        val favoriteMediaIdsToRestore: List<String>
+    )
+
+    private fun captureRemovalUndoPayload(
         itemsToRemove: List<LibraryItem>,
-        onUndoAvailable: (undoAction: () -> Unit) -> Unit
-    ) {
-        if (itemsToRemove.isEmpty()) return
-
+        filter: LibraryFilter
+    ): RemovalUndoPayload {
         val removedItemIds = itemsToRemove.map { it.id }.toSet()
-        val currentFilter = _selectedFilter.value
-
         val watchlistSnapshots = itemsToRemove.filter { it.isWatchlist }.map { item ->
             com.euthopiar.data.local.WatchlistEntity(
                 mediaId = item.mediaId,
@@ -713,7 +721,6 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 addedTimestamp = item.timestamp
             )
         }
-
         val currentHistoryMap = historyMap.value
         val historySnapshots = itemsToRemove.filter { it.isHistory }.map { item ->
             currentHistoryMap[item.mediaId] ?: com.euthopiar.data.local.PlaybackHistoryEntity(
@@ -734,20 +741,48 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 episodeData = item.episodeData
             )
         }
-
         // Only restore favorites if the active filter actually un-favorited them
-        val favoriteMediaIdsToRestore = if (currentFilter == LibraryFilter.FAVORITES || currentFilter == LibraryFilter.ALL) {
+        val favoriteMediaIdsToRestore = if (filter == LibraryFilter.FAVORITES || filter == LibraryFilter.ALL) {
             itemsToRemove.filter { it.isFavorite }.map { it.mediaId }
         } else {
             emptyList()
         }
+        return RemovalUndoPayload(
+            removedItemIds = removedItemIds,
+            watchlistSnapshots = watchlistSnapshots,
+            historySnapshots = historySnapshots,
+            favoriteMediaIdsToRestore = favoriteMediaIdsToRestore
+        )
+    }
+
+    private suspend fun restoreRemovalPayload(payload: RemovalUndoPayload) {
+        if (payload.watchlistSnapshots.isNotEmpty()) {
+            repository.insertWatchlistBatch(payload.watchlistSnapshots)
+        }
+        if (payload.historySnapshots.isNotEmpty()) {
+            repository.insertPlaybackHistoryBatch(payload.historySnapshots)
+        }
+        if (payload.favoriteMediaIdsToRestore.isNotEmpty()) {
+            preferencesRepository.setFavoritesBatch(payload.favoriteMediaIdsToRestore, true)
+        }
+    }
+
+    fun removeFromCurrentFilterWithUndo(
+        itemsToRemove: List<LibraryItem>,
+        onUndoAvailable: (undoAction: () -> Unit) -> Unit
+    ) {
+        if (itemsToRemove.isEmpty()) return
+
+        val capturedFilter = _selectedFilter.value
+        val payload = captureRemovalUndoPayload(itemsToRemove, capturedFilter)
+        val removedItemIds = payload.removedItemIds
 
         // 1. Immediately reflect deletion in UI state so items disappear without any UI lag
         _pendingRemovalIds.update { it + removedItemIds }
 
-        // 2. Launch DB deletion and save the Job
+        // 2. Launch DB deletion using the captured filter and save the Job
         pendingDeletionJob?.cancel()
-        val deletionJob = removeGroupFromCurrentFilter(itemsToRemove)
+        val deletionJob = removeGroupForFilter(itemsToRemove, capturedFilter)
         pendingDeletionJob = deletionJob
 
         // 3. Register undo action
@@ -761,15 +796,7 @@ class LibraryViewModel(application: Application) : AndroidViewModel(application)
                 _pendingRemovalIds.update { it - removedItemIds }
 
                 // Restore database entities
-                if (watchlistSnapshots.isNotEmpty()) {
-                    repository.insertWatchlistBatch(watchlistSnapshots)
-                }
-                if (historySnapshots.isNotEmpty()) {
-                    repository.insertPlaybackHistoryBatch(historySnapshots)
-                }
-                if (favoriteMediaIdsToRestore.isNotEmpty()) {
-                    preferencesRepository.setFavoritesBatch(favoriteMediaIdsToRestore, true)
-                }
+                restoreRemovalPayload(payload)
             }
         }
 

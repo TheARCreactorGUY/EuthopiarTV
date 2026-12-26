@@ -18,7 +18,7 @@ import com.euthopiar.data.cache.CacheCategory
 import com.euthopiar.data.preferences.PreferencesRepository
 import com.euthopiar.data.preferences.preferencesDataStore
 import com.euthopiar.download.DownloadEngine
-import com.euthopiar.ui.player.StreamingPlaybackCacheManager
+import com.euthopiar.download.DownloadStorageVolume
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,7 +29,6 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.nio.file.Files
 import java.util.Locale
 
 sealed class BackupUiState {
@@ -109,7 +108,23 @@ class StorageSettingsViewModel(application: Application) : AndroidViewModel(appl
         viewModelScope.launch { prefs.autoClearP2pOnExit.collect { _autoClearP2pOnExit.value = it } }
         viewModelScope.launch { prefs.lastCacheCleanupTimestamp.collect { _lastAutoCleanTimestamp.value = it } }
         viewModelScope.launch { prefs.lastCacheReclaimedBytes.collect { _lastAutoCleanReclaimedBytes.value = it } }
-        viewModelScope.launch { prefs.customDownloadDir.collect { _customDownloadDir.value = it } }
+        viewModelScope.launch {
+            prefs.customDownloadDir.collect { raw ->
+                if (!raw.isNullOrBlank()) {
+                    val isInvalidScopedPath = withContext(Dispatchers.IO) {
+                        val engine = DownloadEngine(getApplication())
+                        val resolved = File(engine.resolveWritableCustomPath(raw))
+                        !engine.isDirectoryWritable(resolved) && !engine.isAppManagedDirectory(resolved)
+                    }
+                    if (isInvalidScopedPath) {
+                        _customDownloadDir.value = null
+                        prefs.setCustomDownloadDir(null)
+                        return@collect
+                    }
+                }
+                _customDownloadDir.value = raw
+            }
+        }
         refreshAllStorageTelemetry()
     }
 
@@ -262,6 +277,16 @@ class StorageSettingsViewModel(application: Application) : AndroidViewModel(appl
         }
     }
 
+    suspend fun getAvailableDownloadVolumes(): List<DownloadStorageVolume> = withContext(Dispatchers.IO) {
+        DownloadEngine(getApplication()).getAvailableWritableVolumes()
+    }
+
+    suspend fun isDirectoryWritable(rawPath: String): Boolean = withContext(Dispatchers.IO) {
+        val engine = DownloadEngine(getApplication())
+        val resolved = File(engine.resolveWritableCustomPath(rawPath))
+        engine.isDirectoryWritable(resolved)
+    }
+
     private val backupManager = ConfigurationBackupManager(application)
 
     private val _backupUiState = MutableStateFlow<BackupUiState>(BackupUiState.Idle)
@@ -344,7 +369,7 @@ class StorageSettingsViewModel(application: Application) : AndroidViewModel(appl
         val files = dir.listFiles() ?: return 0L
         for (file in files) {
             try {
-                if (Files.isSymbolicLink(file.toPath())) {
+                if (AppCacheManager.checkSymbolicLink(file) != false) {
                     continue
                 }
                 val fileCanonical = file.canonicalFile
@@ -387,7 +412,12 @@ class StorageSettingsViewModel(application: Application) : AndroidViewModel(appl
         val files = dir.listFiles() ?: return true
         for (file in files) {
             try {
-                if (Files.isSymbolicLink(file.toPath())) {
+                val isSymlink = AppCacheManager.checkSymbolicLink(file)
+                if (isSymlink == null) {
+                    allDeleted = false
+                    continue
+                }
+                if (isSymlink) {
                     file.delete()
                     continue
                 }

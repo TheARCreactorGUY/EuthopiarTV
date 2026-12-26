@@ -68,7 +68,7 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
                                 )
                                 val updatedServer = server.copy(streamSource = updatedSource)
                                 _uiState.update { it.copy(selectedServer = updatedServer) }
-                                playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = exoPlayer?.currentPosition ?: _uiState.value.currentPositionMs)
+                                playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = resolveResumePositionForSwitch())
                             }
                         }
                         return
@@ -90,7 +90,7 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
                     )
                     val updatedServer = server.copy(streamSource = updatedSource)
                     _uiState.update { it.copy(selectedServer = updatedServer) }
-                    playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = exoPlayer?.currentPosition ?: _uiState.value.currentPositionMs)
+                    playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = resolveResumePositionForSwitch())
                     return
                 }
             }
@@ -132,15 +132,19 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
             } catch (_: Throwable) {}
         }
 
-        // 1. Audio Decoder / Audio Renderer Recovery
-        val isAudioError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-                error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+        // 1. Audio Decoder / Audio Renderer Recovery (strictly scoped to audio so video failures never mute audio)
+        val looksExplicitlyVideo = error.cause is androidx.media3.exoplayer.video.MediaCodecVideoDecoderException ||
+                error.message?.contains("MediaCodecVideoRenderer", ignoreCase = true) == true ||
+                error.message?.contains("video/", ignoreCase = true) == true
+        val looksAudioCause = error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
                 error.message?.contains("MediaCodecAudioRenderer", ignoreCase = true) == true ||
                 error.message?.contains("AudioRenderer", ignoreCase = true) == true ||
+                error.message?.contains("AudioTrack", ignoreCase = true) == true ||
                 error.message?.contains("audio/", ignoreCase = true) == true ||
-                error.cause?.message?.contains("Audio", ignoreCase = true) == true
+                error.cause?.message?.contains("Audio", ignoreCase = true) == true ||
+                error.cause?.message?.contains("audio/", ignoreCase = true) == true
+        val isAudioError = !looksExplicitlyVideo && looksAudioCause
 
         if (isAudioError) {
             val tracks = exoPlayer?.currentTracks
@@ -174,9 +178,22 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
 
             if (fallback != null) {
                 showToast("Switching to compatible audio track: ${fallback.displayName}...")
-                selectAudioTrack(fallback)
+                selectAudioTrack(fallback, isUserExplicit = false)
                 exoPlayer?.prepare()
                 exoPlayer?.play()
+                return
+            } else if (_uiState.value.audioDecoderMode != AudioDecoderMode.FFMPEG &&
+                !attemptedFfmpegAudioFallbackForCurrentSource &&
+                activePlaybackSource != null
+            ) {
+                attemptedFfmpegAudioFallbackForCurrentSource = true
+                val resumePos = resolveResumePositionForSwitch()
+                showToast("Audio codec unsupported — retrying with FFmpeg decoder...")
+                switchAudioDecoderRuntime(
+                    mode = AudioDecoderMode.FFMPEG,
+                    persistPreference = false,
+                    resumePositionMs = resumePos
+                )
                 return
             } else {
                 // Disable audio track to allow uninterrupted video playback rather than failing completely
@@ -233,6 +250,27 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
                 return
             }
 
+            // Automatic live recovery from hardware video codec failure to Software (SW) decoding
+            val currentDecoder = _uiState.value.videoDecoderMode
+            if (currentDecoder != VideoDecoderMode.SOFTWARE &&
+                !attemptedSoftwareFallbackForCurrentSource &&
+                activePlaybackSource != null
+            ) {
+                attemptedSoftwareFallbackForCurrentSource = true
+                val resumePos = resolveResumePositionForSwitch()
+                android.util.Log.w(
+                    "PlayerViewModel",
+                    "Hardware video decoder failed (${error.errorCodeName}). Switching live to Software (SW) at ${resumePos}ms"
+                )
+                showToast("Hardware decoder failed — switching to Software (SW)…")
+                switchDecoderRuntime(
+                    mode = VideoDecoderMode.SOFTWARE,
+                    persistPreference = false,
+                    resumePositionMs = resumePos
+                )
+                return
+            }
+
             if (_uiState.value.smartFailoverEnabled) {
                 val currentServer = _uiState.value.selectedServer
                 if (currentServer != null) {
@@ -240,10 +278,11 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
                 }
                 val non4kFallback = _uiState.value.availableServers.firstOrNull {
                     it.id !in failedServerIds &&
+                            !it.isCloudStream &&
                             !it.resolutionLabel.contains("2160") &&
                             !it.resolutionLabel.contains("4k", ignoreCase = true)
                 }
-                val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds }
+                val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds && !it.isCloudStream }
                 if (fallback != null) {
                     showToast("Stream exceeds hardware decoder limits. Switching to ${fallback.serverName} (${fallback.resolutionLabel})...")
                     selectServer(fallback, isUserExplicit = false)
@@ -278,7 +317,8 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
                         )
                         val updatedServer = currentServer.copy(streamSource = updatedSource)
                         _uiState.update { it.copy(selectedServer = updatedServer) }
-                        playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = exoPlayer?.currentPosition ?: _uiState.value.currentPositionMs)
+                        com.euthopiar.ui.player.sequential.SequentialStreamManager.clearPinnedUrls()
+                        playStreamSource(updatedSource, streamResult?.subtitles ?: emptyList(), seekToPosition = resolveResumePositionForSwitch())
                     }
                     return@launch
                 } else {
@@ -303,7 +343,7 @@ internal fun PlayerViewModel.handlePlayerError(error: PlaybackException) {
 
         if (isTransientIo && currentServer != null && transientIoRetryCount < 3) {
             transientIoRetryCount++
-            val resumePos = (pendingDeferredSeekMs ?: exoPlayer?.currentPosition?.takeIf { it > 0L } ?: _uiState.value.currentPositionMs).coerceAtLeast(0L)
+            val resumePos = resolveResumePositionForSwitch()
             android.util.Log.i("PlayerViewModel", "Transient playback IO error ($transientIoRetryCount/3) on ${currentServer.serverName}. Auto-recovering at ${resumePos}ms...")
             viewModelScope.launch {
                 kotlinx.coroutines.delay(200L)
@@ -345,6 +385,22 @@ internal fun PlayerViewModel.fallbackToNextServer(currentServer: ServerSourceOpt
     if (instant) {
         android.util.Log.d("PlayerViewModel", "Instant failover triggered (0ms) for error: ${error.errorCodeName} - ${error.message}")
     }
+    if (_uiState.value.isOfflinePlayback &&
+        _uiState.value.videoDecoderMode != VideoDecoderMode.SOFTWARE &&
+        !attemptedSoftwareFallbackForCurrentSource &&
+        activePlaybackSource != null
+    ) {
+        attemptedSoftwareFallbackForCurrentSource = true
+        val resumePos = resolveResumePositionForSwitch()
+        android.util.Log.w("PlayerViewModel", "Offline playback error (${error.errorCodeName}); retrying with Software (SW) decoder at ${resumePos}ms")
+        showToast("Retrying download with Software (SW) decoder…")
+        switchDecoderRuntime(
+            mode = VideoDecoderMode.SOFTWARE,
+            persistPreference = false,
+            resumePositionMs = resumePos
+        )
+        return
+    }
     if (!_uiState.value.smartFailoverEnabled) {
         android.util.Log.w("PlayerViewModel", "Smart failover disabled; playback error on ${currentServer?.serverName}: ${error.localizedMessage}", error)
         _uiState.update {
@@ -361,7 +417,7 @@ internal fun PlayerViewModel.fallbackToNextServer(currentServer: ServerSourceOpt
         failedServerIds.add(currentServer.id)
     }
     val otherServers = _uiState.value.availableServers
-        .filter { it.id !in failedServerIds }
+        .filter { it.id !in failedServerIds && !it.isCloudStream }
         .sortedBy { if (it.healthCategory == ServerHealthCategory.UNWATCHABLE) 1 else 0 }
     if (otherServers.isNotEmpty()) {
         val fallback = otherServers.first()
@@ -600,10 +656,11 @@ internal fun PlayerViewModel.startPositionTicker() {
                         failedServerIds.add(currentServer.id)
                         val non4kFallback = _uiState.value.availableServers.firstOrNull {
                             it.id !in failedServerIds &&
+                                    !it.isCloudStream &&
                                     !it.resolutionLabel.contains("2160") &&
                                     !it.resolutionLabel.contains("4k", ignoreCase = true)
                         }
-                        val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds }
+                        val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds && !it.isCloudStream }
                         if (fallback != null) {
                             showToast("Video stream unsupported. Switching to ${fallback.serverName} (${fallback.resolutionLabel})...")
                             selectServer(fallback, isUserExplicit = false)
@@ -653,12 +710,51 @@ internal fun PlayerViewModel.startPositionTicker() {
                                 durationMs = resolvedDurationMs
                             )
                         }
-                    } else if (curState.durationMs != resolvedDurationMs) {
-                        _uiState.update { it.copy(durationMs = resolvedDurationMs) }
+                    } else if ((curState.currentPositionMs == 0L && effectivePos > 0L) ||
+                        (resolvedDurationMs > 0L && curState.durationMs != resolvedDurationMs)
+                    ) {
+                        _uiState.update {
+                            it.copy(
+                                currentPositionMs = if (it.currentPositionMs == 0L && effectivePos > 0L) effectivePos else it.currentPositionMs,
+                                durationMs = if (resolvedDurationMs > 0L) resolvedDurationMs else it.durationMs
+                            )
+                        }
                     }
                     val effectiveDur = if (player.duration > 0) player.duration else resolvedDurationMs
                     if (!_uiState.value.isLiveStream && !isCurrentLiveStream) {
-                        checkAndTriggerUpNext(effectivePos, effectiveDur)
+                        val tickNow = System.currentTimeMillis()
+                        val deltaWallMs = if (lastTickerWallMs > 0L) (tickNow - lastTickerWallMs).coerceIn(0L, 2_000L) else 0L
+                        lastTickerWallMs = tickNow
+                        if (deferred == null && player.playbackState == Player.STATE_READY) {
+                            val seqBridgeState = com.euthopiar.ui.player.sequential.SequentialStreamManager.getActiveSession()?.bridgeState?.value
+                            if (seqBridgeState is com.euthopiar.ui.player.sequential.BridgeState.SeekClamped) {
+                                resumeGuard.onSeekClampedByEngine(pos)
+                            }
+                            if (awaitingReadySettle) {
+                                readySettleElapsedMs += deltaWallMs
+                            }
+                            val prevPhase = resumeGuard.phase
+                            resumeGuard.onPlaybackPositionObserved(
+                                actualPositionMs = pos,
+                                actualDurationMs = effectiveDur,
+                                isPlaying = player.isPlaying,
+                                deltaWallMs = deltaWallMs,
+                                hasPassedReadySettle = awaitingReadySettle && readySettleElapsedMs >= 2_500L
+                            )
+                            if (resumeGuard.phase == ResumeGuardPhase.LANDED) {
+                                awaitingReadySettle = false
+                                readySettleElapsedMs = 0L
+                            } else if (resumeGuard.phase == ResumeGuardPhase.BLOCKED_UNSEEKABLE && prevPhase != ResumeGuardPhase.BLOCKED_UNSEEKABLE && !unseekableNoticeShown) {
+                                unseekableNoticeShown = true
+                                awaitingReadySettle = false
+                                val protectedTime = formatTimecode(resumeGuard.canonicalProgressMs)
+                                showToast("This source can't resume at $protectedTime — saved progress is protected.")
+                            }
+                        }
+                        if (resumeGuard.canTriggerUpNextOrAutoAdvance()) {
+                            checkAndTriggerUpNext(effectivePos, effectiveDur)
+                        }
+                        preloadNextEpisodeIfNeeded(effectivePos, effectiveDur)
                         checkSkipIntroAndOutro(effectivePos, effectiveDur)
                     }
                 }
@@ -667,8 +763,10 @@ internal fun PlayerViewModel.startPositionTicker() {
 
                 val now = System.currentTimeMillis()
                 if (now - lastProgressSaveTimestamp >= 5000L && player.isPlaying && pos > 0L && deferred == null) {
-                    lastProgressSaveTimestamp = now
-                    savePlaybackProgress(notifyCloud = false, triggerScrobble = false)
+                    if (resumeGuard.canPersistProgress(pos)) {
+                        lastProgressSaveTimestamp = now
+                        savePlaybackProgress(notifyCloud = false, triggerScrobble = false)
+                    }
                 }
             }
             val currentSpeed = exoPlayer?.playbackParameters?.speed ?: 1.0f
@@ -691,7 +789,7 @@ internal fun PlayerViewModel.triggerFailover(reason: String = "Buffering stalled
         failedServerIds.add(currentServer.id)
     }
     val otherServers = _uiState.value.availableServers
-        .filter { it.id !in failedServerIds }
+        .filter { it.id !in failedServerIds && !it.isCloudStream }
         .sortedBy { if (it.healthCategory == ServerHealthCategory.UNWATCHABLE) 1 else 0 }
     if (otherServers.isNotEmpty()) {
         val fallback = otherServers.first()
@@ -723,6 +821,7 @@ internal fun PlayerViewModel.triggerFailover(reason: String = "Buffering stalled
 }
 
 internal fun PlayerViewModel.checkAndTriggerUpNext(pos: Long, duration: Long) {
+    if (!resumeGuard.canTriggerUpNextOrAutoAdvance()) return
     if (!isAutoPlayNextEnabled || isUpNextDismissed || upNextJob != null || !_uiState.value.hasNextEpisode || duration <= 0L || _uiState.value.selectedSleepTimer == SleepTimerOption.END_OF_EPISODE) return
     val remaining = duration - pos
     if (remaining in 1L..35_000L) {

@@ -96,6 +96,11 @@ class MainActivity : ComponentActivity() {
         val isWarmStart = savedInstanceState != null || hasShownSplashInProcess
         if (!isWarmStart) {
             AppLaunchCoordinator.reset()
+        } else {
+            // Guarantees Home/PIN/Onboarding are immediately visible after process-restored starts
+            // where savedInstanceState != null skips AppIgnitionSequence.
+            hasShownSplashInProcess = true
+            AppLaunchCoordinator.notifyIgnitionFinished()
         }
 
         // Ordered startup reconciliation: wait until Home hydrates (or max 5s) so startup network &
