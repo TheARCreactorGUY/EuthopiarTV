@@ -1,6 +1,7 @@
 package com.euthopiar.core.js
 
 import com.euthopiar.core.model.StreamContainer
+import com.euthopiar.core.streams.StreamParser
 import com.euthopiar.core.streams.toStreamItem
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -142,6 +143,45 @@ class PluginRuntimeStructuredMetadataTest {
             url = "https://cdn.example.com/movie_2160p.mkv"
         ).toStreamItem(dummyScraper)
         assertEquals("4K 2160p", resTrue4k.quality)
+    }
+
+    @Test
+    fun `StreamParser fixes 4KHDHub and DS4K resolution detection and preserves structured fields`() {
+        val payload = """
+            {
+              "streams": [
+                {
+                  "name": "4KHDHub",
+                  "title": "4KHDHub DS4K Movie 1080p BluRay",
+                  "url": "https://cdn.example.com/video.mp4",
+                  "server": "4KHDHub",
+                  "subServer": "Mirror 1",
+                  "streamType": "Direct MP4",
+                  "isAdaptive": false,
+                  "hdrType": "HDR10",
+                  "codec": "HEVC",
+                  "audioFormat": "DDP 5.1",
+                  "sourceType": "BluRay",
+                  "tags": ["10bit"]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val items = StreamParser.parse(payload, "4KHDHub", "plugin.4khdhub")
+        assertEquals(1, items.size)
+        val item = items[0]
+        assertEquals("1080p FHD", item.quality)
+        assertEquals(StreamContainer.MP4, item.container)
+        assertEquals("4KHDHub", item.server)
+        assertEquals("Mirror 1", item.subServer)
+        assertEquals("Direct MP4", item.streamType)
+        assertEquals(false, item.isAdaptive)
+        assertEquals("HDR10", item.hdrType)
+        assertEquals("HEVC", item.codec)
+        assertEquals("DDP 5.1", item.audioFormat)
+        assertEquals("BluRay", item.sourceType)
+        assertEquals(listOf("10bit"), item.tags)
     }
 
     @Test

@@ -11,3 +11,18 @@
 -keepclassmembers class com.euthopiar.core.debrid.** { *; }
 -keep class com.euthopiar.core.p2p.** { *; }
 -keepclassmembers class com.euthopiar.core.p2p.** { *; }
+-keep class com.euthopiar.core.model.** { *; }
+-keepclassmembers class com.euthopiar.core.model.** { *; }
+-keep class com.euthopiar.core.util.TmdbBridge$** { *; }
+-keepclassmembers class com.euthopiar.core.util.TmdbBridge$** { *; }
+-keep class com.euthopiar.core.util.TmdbMediaExtrasClient$** { *; }
+-keepclassmembers class com.euthopiar.core.util.TmdbMediaExtrasClient$** { *; }
+-keep class com.euthopiar.core.util.PersonProfile** { *; }
+-keepclassmembers class com.euthopiar.core.util.PersonProfile** { *; }
+-keep class com.euthopiar.core.util.SeasonExtras** { *; }
+-keepclassmembers class com.euthopiar.core.util.SeasonExtras** { *; }
+-keep class com.euthopiar.core.util.BrandBadgeItem** { *; }
+-keepclassmembers class com.euthopiar.core.util.BrandBadgeItem** { *; }
+-keep class com.euthopiar.core.util.MediaProviderBranding** { *; }
+-keepclassmembers class com.euthopiar.core.util.MediaProviderBranding** { *; }
+

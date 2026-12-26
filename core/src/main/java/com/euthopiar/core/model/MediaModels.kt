@@ -3,6 +3,7 @@ package com.euthopiar.core.model
 import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
+@Serializable
 enum class MediaType { MOVIE, TV_SERIES, ANIME, LIVE_TV }
 
 @Serializable
@@ -32,6 +33,7 @@ data class MediaItem(
     val releaseDate: String? = null,
     val releaseStatus: ReleaseStatus? = null,
     val description: String? = null,
+    val episodeCount: Int? = null
 ) {
     fun withEnrichment(
         logoUrl: String? = this.logoUrl,
@@ -44,7 +46,8 @@ data class MediaItem(
         genres: List<String> = this.genres,
         releaseDate: String? = this.releaseDate,
         releaseStatus: ReleaseStatus? = this.releaseStatus,
-        description: String? = this.description
+        description: String? = this.description,
+        episodeCount: Int? = this.episodeCount
     ): MediaItem {
         return this.copy(
             logoUrl = logoUrl ?: this.logoUrl,
@@ -57,7 +60,8 @@ data class MediaItem(
             genres = if (genres.isNotEmpty()) genres else this.genres,
             releaseDate = releaseDate ?: this.releaseDate,
             releaseStatus = releaseStatus ?: this.releaseStatus,
-            description = description ?: this.description
+            description = description ?: this.description,
+            episodeCount = episodeCount ?: this.episodeCount
         )
     }
 }
@@ -99,6 +103,17 @@ data class AudioTrackDescriptor(
 
 @Immutable
 @Serializable
+data class MediaTrailer(
+    val id: String,
+    val url: String,
+    val title: String,
+    val type: String? = null,
+    val thumbnailUrl: String? = null,
+    val youtubeKey: String? = null
+)
+
+@Immutable
+@Serializable
 data class MediaDetail(
     val id: String,
     val title: String,
@@ -121,7 +136,9 @@ data class MediaDetail(
     val rottenTomatoesRating: String? = null,
     val recommendations: List<MediaItem> = emptyList(),
     val trailerUrl: String? = null,
+    val trailers: List<MediaTrailer> = emptyList(),
     val directors: List<String> = emptyList(),
+    val seasonPosters: Map<Int, String> = emptyMap(),
     val seasonBanners: Map<Int, String> = emptyMap(),
     val seasonYears: Map<Int, Int> = emptyMap(),
     val seasonNames: Map<Int, String> = emptyMap()
@@ -139,7 +156,8 @@ data class EpisodeItem(
     val description: String? = null,
     val duration: String? = null,
     val audioType: AudioReleaseType = AudioReleaseType.SUB,
-    val availableLanguages: List<String> = emptyList()
+    val availableLanguages: List<String> = emptyList(),
+    val rating: String? = null
 )
 
 enum class StreamContainer {
@@ -200,7 +218,10 @@ data class StreamSource(
     val sourceType: String? = null,
     val tags: List<String> = emptyList(),
     val language: String? = null,
-    val isOfficialProvider: Boolean = false
+    val isOfficialProvider: Boolean = false,
+    val isSequential: Boolean = false,
+    val audioLanguages: List<String> = emptyList(),
+    val isMultiAudio: Boolean = false
 ) {
     val server: String get() = serverName
     val isM3M8: Boolean get() = isM3u8
