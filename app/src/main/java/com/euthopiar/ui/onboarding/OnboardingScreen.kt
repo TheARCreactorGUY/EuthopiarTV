@@ -530,4 +530,5 @@ private fun getRegionCode(preset: ContentRegionPreset): String = when (preset) {
     ContentRegionPreset.UNITED_KINGDOM -> "UK"
     ContentRegionPreset.SOUTH_KOREA -> "KR"
     ContentRegionPreset.JAPAN -> "JP"
+    else -> ContentRegionPreset.shortCode(preset)
 }

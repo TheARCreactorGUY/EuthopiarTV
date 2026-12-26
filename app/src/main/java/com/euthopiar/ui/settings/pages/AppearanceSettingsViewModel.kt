@@ -18,6 +18,9 @@ class AppearanceSettingsViewModel(application: Application) : AndroidViewModel(a
     private val _contentRegionPreset = kotlinx.coroutines.flow.MutableStateFlow(ContentRegionPreset.GLOBAL)
     val contentRegionPreset: StateFlow<ContentRegionPreset> = _contentRegionPreset
 
+    private val _contentRegionPresets = kotlinx.coroutines.flow.MutableStateFlow(listOf(ContentRegionPreset.GLOBAL))
+    val contentRegionPresets: StateFlow<List<ContentRegionPreset>> = _contentRegionPresets
+
     private val _cardScaleMode = kotlinx.coroutines.flow.MutableStateFlow(CardScaleMode.FLAGSHIP)
     val cardScaleMode: StateFlow<CardScaleMode> = _cardScaleMode
 
@@ -41,7 +44,10 @@ class AppearanceSettingsViewModel(application: Application) : AndroidViewModel(a
 
     init {
         viewModelScope.launch {
-            prefs.contentRegionPreset.collect { _contentRegionPreset.value = it }
+            prefs.contentRegionPresets.collect { presets ->
+                _contentRegionPresets.value = presets
+                _contentRegionPreset.value = presets.firstOrNull() ?: ContentRegionPreset.GLOBAL
+            }
         }
         viewModelScope.launch {
             prefs.cardScaleMode.collect { _cardScaleMode.value = it }
@@ -67,8 +73,22 @@ class AppearanceSettingsViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun setContentRegionPreset(preset: ContentRegionPreset) {
-        _contentRegionPreset.value = preset
-        viewModelScope.launch { prefs.setContentRegionPreset(preset) }
+        setContentRegionPresets(listOf(preset))
+    }
+
+    fun setContentRegionPresets(presets: List<ContentRegionPreset>) {
+        val normalized = presets.distinct().take(ContentRegionPreset.MAX_SELECTED_REGIONS)
+            .ifEmpty { listOf(ContentRegionPreset.GLOBAL) }
+        _contentRegionPresets.value = normalized
+        _contentRegionPreset.value = normalized.first()
+        viewModelScope.launch { prefs.setContentRegionPresets(normalized) }
+    }
+
+    fun toggleContentRegionPreset(preset: ContentRegionPreset) {
+        val updated = ContentRegionPreset.toggleSelection(_contentRegionPresets.value, preset)
+        if (updated != _contentRegionPresets.value) {
+            setContentRegionPresets(updated)
+        }
     }
 
     fun setCardScaleMode(mode: CardScaleMode) {
@@ -107,7 +127,7 @@ class AppearanceSettingsViewModel(application: Application) : AndroidViewModel(a
     }
 
     fun resetDefaults() {
-        setContentRegionPreset(ContentRegionPreset.GLOBAL)
+        setContentRegionPresets(listOf(ContentRegionPreset.GLOBAL))
         setNavbarStyle(NavbarStyle.FLOATING)
         setCardScaleMode(CardScaleMode.FLAGSHIP)
         setSectionLabelStyle(SectionLabelStyle.AccentBar)

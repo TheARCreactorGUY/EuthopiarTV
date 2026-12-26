@@ -35,15 +35,19 @@ import java.io.FileInputStream
 internal object PlayerExoConfigHelper {
 
     fun createAdaptiveLoadControl(context: Context, bufferMb: Int): DefaultLoadControl {
+        // Clamp buffer size strictly by app Java heap limit (memoryClass), NOT total system RAM,
+        // so devices with a 256MB ART heap cap never allocate 100MB of ExoPlayer byte[] buffers.
         val actManager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val memInfo = ActivityManager.MemoryInfo()
-        actManager?.getMemoryInfo(memInfo)
-        val totalRamMb = (memInfo.totalMem / (1024 * 1024)).toInt()
-        val isHighRam = (actManager?.memoryClass ?: 192) >= 384 || totalRamMb > 4500
-        val maxRamBytes = if (isHighRam) 128 * 1024 * 1024 else 64 * 1024 * 1024
-        val requestedBytes = bufferMb.coerceIn(25, 100) * 1024 * 1024
+        val heapClassMb = actManager?.memoryClass ?: 192
+        val maxRamBytes = when {
+            heapClassMb >= 512 -> 64 * 1024 * 1024
+            heapClassMb >= 384 -> 48 * 1024 * 1024
+            heapClassMb >= 256 -> 32 * 1024 * 1024
+            else -> 20 * 1024 * 1024
+        }
+        val requestedBytes = bufferMb.coerceIn(16, 100) * 1024 * 1024
         val targetBytes = requestedBytes.coerceAtMost(maxRamBytes)
-        val bufferScale = bufferMb.coerceIn(25, 100) / 50f
+        val bufferScale = bufferMb.coerceIn(16, 100) / 50f
         val minBufferMs = (20_000 * bufferScale).toInt().coerceIn(10_000, 45_000)
         val maxBufferMs = (50_000 * bufferScale).toInt().coerceIn(25_000, 100_000)
 
@@ -61,43 +65,84 @@ internal object PlayerExoConfigHelper {
     }
 
     fun createChannelMixingAudioProcessor(): ChannelMixingAudioProcessor {
+        // Register normalized matrices for ALL channel counts 1..8 so ChannelMixingAudioProcessor
+        // NEVER clips multi-channel surround downmixes or throws UnhandledAudioFormatException.
         return ChannelMixingAudioProcessor().apply {
             putChannelMixingMatrix(ChannelMixingMatrix.create(1, 2))
             putChannelMixingMatrix(ChannelMixingMatrix.create(2, 2))
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     3, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.7071f)
+                    floatArrayOf(
+                        0.7071f, 0.0f,
+                        0.0f, 0.7071f,
+                        0.5f, 0.5f
+                    )
                 )
             )
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     4, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.0f, 0.0f, 0.7071f)
+                    floatArrayOf(
+                        0.7071f, 0.0f,
+                        0.0f, 0.7071f,
+                        0.5f, 0.0f,
+                        0.0f, 0.5f
+                    )
                 )
             )
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     5, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.7071f, 0.7071f, 0.0f, 0.0f, 0.7071f)
+                    floatArrayOf(
+                        0.5858f, 0.0f,
+                        0.0f, 0.5858f,
+                        0.4142f, 0.4142f,
+                        0.4142f, 0.0f,
+                        0.0f, 0.4142f
+                    )
                 )
             )
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     6, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.7071f, 0.0f, 0.0f, 0.7071f, 0.0f, 0.0f, 0.7071f)
+                    floatArrayOf(
+                        0.5858f, 0.0f,
+                        0.0f, 0.5858f,
+                        0.4142f, 0.4142f,
+                        0.0f, 0.0f,
+                        0.4142f, 0.0f,
+                        0.0f, 0.4142f
+                    )
                 )
             )
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     7, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.7071f, 0.0f, 0.0f, 0.5f, 0.5f, 0.7071f, 0.0f, 0.0f, 0.7071f)
+                    floatArrayOf(
+                        0.55f, 0.0f,
+                        0.0f, 0.55f,
+                        0.3889f, 0.3889f,
+                        0.0f, 0.0f,
+                        0.275f, 0.275f,
+                        0.3889f, 0.0f,
+                        0.0f, 0.3889f
+                    )
                 )
             )
             putChannelMixingMatrix(
                 ChannelMixingMatrix(
                     8, 2,
-                    floatArrayOf(1.0f, 0.0f, 0.0f, 1.0f, 0.7071f, 0.7071f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.5f, 0.7071f, 0.0f, 0.0f, 0.7071f)
+                    floatArrayOf(
+                        0.55f, 0.0f,
+                        0.0f, 0.55f,
+                        0.3889f, 0.3889f,
+                        0.0f, 0.0f,
+                        0.275f, 0.0f,
+                        0.0f, 0.275f,
+                        0.3889f, 0.0f,
+                        0.0f, 0.3889f
+                    )
                 )
             )
         }
@@ -107,6 +152,18 @@ internal object PlayerExoConfigHelper {
         context: Context,
         audioPassthrough: Boolean,
         hwAccel: Boolean
+    ): DefaultRenderersFactory = createRenderersFactory(
+        context = context,
+        audioPassthrough = audioPassthrough,
+        videoDecoderMode = if (hwAccel) VideoDecoderMode.AUTO else VideoDecoderMode.SOFTWARE,
+        audioDecoderMode = if (hwAccel) AudioDecoderMode.AUTO else AudioDecoderMode.FFMPEG
+    )
+
+    fun createRenderersFactory(
+        context: Context,
+        audioPassthrough: Boolean,
+        videoDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+        audioDecoderMode: AudioDecoderMode = AudioDecoderMode.AUTO
     ): DefaultRenderersFactory {
         return object : DefaultRenderersFactory(context) {
             override fun buildAudioRenderers(
@@ -129,16 +186,31 @@ internal object PlayerExoConfigHelper {
                     eventListener,
                     out
                 )
-                if (out.none { it.javaClass.name.contains("FfmpegAudioRenderer") }) {
-                    try {
-                        val ffmpegRenderer = androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer(
-                            eventHandler,
-                            eventListener,
-                            audioSink
-                        )
-                        out.add(ffmpegRenderer)
-                    } catch (t: Throwable) {
-                        android.util.Log.w("PlayerExoConfigHelper", "Could not instantiate FfmpegAudioRenderer: ${t.message}")
+                // Register FfmpegAudioRenderer according to AudioDecoderMode (type-safe check avoids R8 obfuscation)
+                val existingFfmpegIndex = out.indexOfFirst {
+                    it is androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer
+                }
+                val preferFfmpeg = audioDecoderMode == AudioDecoderMode.FFMPEG
+                val allowFfmpeg = audioDecoderMode != AudioDecoderMode.SYSTEM
+                if (allowFfmpeg) {
+                    if (existingFfmpegIndex < 0) {
+                        try {
+                            val ffmpegRenderer = androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer(
+                                eventHandler,
+                                eventListener,
+                                audioSink
+                            )
+                            if (preferFfmpeg) {
+                                out.add(0, ffmpegRenderer)
+                            } else {
+                                out.add(ffmpegRenderer)
+                            }
+                        } catch (t: Throwable) {
+                            android.util.Log.w("PlayerExoConfigHelper", "Could not instantiate FfmpegAudioRenderer: ${t.message}")
+                        }
+                    } else if (preferFfmpeg && existingFfmpegIndex > 0) {
+                        val ffmpeg = out.removeAt(existingFfmpegIndex)
+                        out.add(0, ffmpeg)
                     }
                 }
             }
@@ -160,25 +232,39 @@ internal object PlayerExoConfigHelper {
                     .build()
             }
         }.apply {
-            setExtensionRendererMode(
-                if (hwAccel) DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
-                else DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
-            )
+            setMediaCodecSelector(VideoDecoderMediaCodecSelector(videoDecoderMode))
+            when (audioDecoderMode) {
+                AudioDecoderMode.FFMPEG -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+                AudioDecoderMode.SYSTEM -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
+                AudioDecoderMode.AUTO -> setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            }
             setEnableDecoderFallback(true)
             setEnableAudioTrackPlaybackParams(false)
         }
     }
 
-    fun createTrackSelector(context: Context): DefaultTrackSelector {
+    fun createTrackSelector(
+        context: Context,
+        preferredAudioLanguage: String? = null,
+        preferredSubtitleLanguage: String = "en"
+    ): DefaultTrackSelector {
         return DefaultTrackSelector(context).apply {
-            setParameters(
-                buildUponParameters()
-                    .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
-                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                    .setAllowVideoNonSeamlessAdaptiveness(true)
-                    .setAllowAudioMixedMimeTypeAdaptiveness(true)
-                    .setAllowAudioMixedChannelCountAdaptiveness(true)
-            )
+            val paramsBuilder = buildUponParameters()
+                .setAllowInvalidateSelectionsOnRendererCapabilitiesChange(true)
+                .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                .setAllowVideoNonSeamlessAdaptiveness(true)
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
+            preferredAudioLanguage?.takeIf { it.isNotBlank() && it != "auto" }?.let {
+                paramsBuilder.setPreferredAudioLanguage(it)
+            }
+            when (preferredSubtitleLanguage.lowercase()) {
+                "off" -> paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                "auto", "" -> paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                else -> paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                    .setPreferredTextLanguage(preferredSubtitleLanguage)
+            }
+            setParameters(paramsBuilder)
         }
     }
 
@@ -214,6 +300,10 @@ internal object PlayerExoConfigHelper {
     }
 
     fun detectLocalMediaMimeType(cleanStreamUrl: String): String? {
+        val cleanUrlPath = cleanStreamUrl.substringBefore('?').substringBefore('#')
+        if (cleanUrlPath.endsWith(".m3u8", ignoreCase = true) || cleanUrlPath.endsWith(".m3u", ignoreCase = true)) {
+            return null
+        }
         return try {
             val filePath = if (cleanStreamUrl.startsWith("file://")) {
                 Uri.parse(cleanStreamUrl).path ?: cleanStreamUrl.removePrefix("file://")
@@ -225,11 +315,14 @@ internal object PlayerExoConfigHelper {
                 val headerBytes = ByteArray(188)
                 FileInputStream(localFileOnDisk).use { it.read(headerBytes) }
                 val headerStr = String(headerBytes, Charsets.ISO_8859_1)
+                if (headerStr.startsWith("#EXTM3U")) {
+                    return null
+                }
                 when {
-                    headerStr.contains("ftyp") || headerStr.contains("moov") || headerStr.contains("moof") -> MimeTypes.VIDEO_MP4
-                    headerBytes[0] == 0x47.toByte() -> MimeTypes.VIDEO_MP2T
                     headerBytes[0] == 0x1A.toByte() && headerBytes[1] == 0x45.toByte() &&
                         headerBytes[2] == 0xDF.toByte() && headerBytes[3] == 0xA3.toByte() -> MimeTypes.VIDEO_MATROSKA
+                    headerBytes[0] == 0x47.toByte() -> MimeTypes.VIDEO_MP2T
+                    headerStr.contains("ftyp") || headerStr.contains("moov") || headerStr.contains("moof") -> MimeTypes.VIDEO_MP4
                     else -> null
                 }
             } else {

@@ -172,6 +172,68 @@ class AppCacheManagerTest {
         assertTrue("Open ExoPlayer SimpleCache must never be deleted mid-playback", activeVideoChunk.exists())
     }
 
+    @Test
+    fun inspectDirectoriesBreakdown_countsTmdbDiskCacheAndMaintenancePreservesIt() {
+        val cacheRoot = tempFolder.newFolder("app_cache_tmdb_disk")
+        val nowMs = 1_750_000_000_000L
+
+        val tmdbDiskDir = File(cacheRoot, com.euthopiar.core.util.TmdbBridge.DISK_CACHE_DIR_NAME).apply { mkdirs() }
+        val homeJson = createSizedFile(tmdbDiskDir, "home_global.json", 4096, nowMs - 30 * dayMs)
+        val imdbMapJson = createSizedFile(tmdbDiskDir, "imdb_map.json", 1024, nowMs - 30 * dayMs)
+
+        val breakdownBefore = AppCacheManager.inspectDirectoriesBreakdown(
+            cacheRoot = cacheRoot,
+            externalCacheRoots = emptyList(),
+            excludedCanonicalPaths = emptySet()
+        )
+        assertEquals(5120L, breakdownBefore.metadataAndTempBytes)
+
+        AppCacheManager.runMaintenanceInDirectories(
+            cacheRoot = cacheRoot,
+            externalCacheRoots = emptyList(),
+            excludedCanonicalPaths = emptySet(),
+            maxCacheLimitMb = 250,
+            retentionDays = 1,
+            freeDiskBytes = 100L * mb,
+            nowMs = nowMs
+        )
+
+        assertTrue("Routine maintenance must preserve home_global.json", homeJson.exists())
+        assertTrue("Routine maintenance must preserve imdb_map.json", imdbMapJson.exists())
+
+        val breakdownAfter = AppCacheManager.inspectDirectoriesBreakdown(
+            cacheRoot = cacheRoot,
+            externalCacheRoots = emptyList(),
+            excludedCanonicalPaths = emptySet()
+        )
+        assertEquals(5120L, breakdownAfter.metadataAndTempBytes)
+    }
+
+    @Test
+    fun checkSymbolicLinkLegacy_handlesNormalFilesDirectoriesAndSymlinksSafely() {
+        val root = tempFolder.newFolder("symlink_legacy_test")
+        val subDir = File(root, "sub").apply { mkdirs() }
+        val normalFile = createSizedFile(subDir, "item.bin", 128, 1_750_000_000_000L)
+
+        // Plain JVM unit test has Build.VERSION.SDK_INT == 0, exercising the pre-API-26 path directly
+        assertEquals(false, AppCacheManager.checkSymbolicLink(subDir))
+        assertEquals(false, AppCacheManager.checkSymbolicLink(normalFile))
+        assertEquals(false, AppCacheManager.checkSymbolicLinkLegacy(normalFile))
+
+        val targetDir = tempFolder.newFolder("outside_target")
+        createSizedFile(targetDir, "big.mkv", 4096, 1_750_000_000_000L)
+        val linkDir = File(root, "link_to_target")
+        val created = try {
+            java.nio.file.Files.createSymbolicLink(linkDir.toPath(), targetDir.toPath())
+            true
+        } catch (_: Exception) {
+            false
+        }
+        if (created) {
+            assertEquals(true, AppCacheManager.checkSymbolicLinkLegacy(linkDir))
+        }
+    }
+
     private fun createSizedFile(parent: File, name: String, bytes: Int, lastModifiedMs: Long): File {
         return File(parent, name).apply {
             writeBytes(ByteArray(bytes) { 1 })

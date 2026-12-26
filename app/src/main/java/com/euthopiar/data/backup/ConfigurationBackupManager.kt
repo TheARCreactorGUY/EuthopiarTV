@@ -17,6 +17,7 @@ import com.euthopiar.data.profile.UserProfile
 import com.euthopiar.data.repository.Playlist
 import com.euthopiar.data.repository.PlaylistRepository
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -24,6 +25,7 @@ import kotlinx.serialization.json.Json
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 
 /**
  * Inspection summary returned before applying a configuration restore.
@@ -73,15 +75,18 @@ class ConfigurationBackupManager(private val context: Context) {
         const val BACKUP_VERSION = 3
         const val MAX_BACKUP_SIZE_BYTES = 15 * 1024 * 1024 // 15 MB ceiling
 
-        private enum class KeyType { STRING, BOOLEAN, INT, LONG, STRING_SET }
+        private enum class KeyType { STRING, BOOLEAN, INT, LONG, FLOAT, STRING_SET }
 
         private val PREFERENCES_SCHEMA: Map<String, KeyType> = mapOf(
             // String preferences
             "default_quality" to KeyType.STRING,
+            "player_aspect_ratio" to KeyType.STRING,
+            "player_decoder_mode" to KeyType.STRING,
             "subtitle_color" to KeyType.STRING,
             "custom_download_dir" to KeyType.STRING,
             "active_provider" to KeyType.STRING,
             "content_region_preset" to KeyType.STRING,
+            "content_region_presets" to KeyType.STRING,
             "card_scale_mode" to KeyType.STRING,
             "navbar_style" to KeyType.STRING,
             "recent_searches_csv" to KeyType.STRING,
@@ -95,6 +100,10 @@ class ConfigurationBackupManager(private val context: Context) {
             "trakt_username" to KeyType.STRING,
             "skipped_update_version" to KeyType.STRING,
             "last_app_version" to KeyType.STRING,
+            "walkthrough_completed_version" to KeyType.STRING,
+            "audio_decoder_mode" to KeyType.STRING,
+            "preferred_audio_language" to KeyType.STRING,
+            "preferred_subtitle_language" to KeyType.STRING,
 
             // Boolean preferences
             "auto_play_next_episode" to KeyType.BOOLEAN,
@@ -107,7 +116,19 @@ class ConfigurationBackupManager(private val context: Context) {
             "reduce_motion" to KeyType.BOOLEAN,
             "library_offline_only" to KeyType.BOOLEAN,
             "trakt_scrobble_enabled" to KeyType.BOOLEAN,
+            "trakt_sync_watchlist" to KeyType.BOOLEAN,
+            "trakt_sync_playback" to KeyType.BOOLEAN,
+            "trakt_sync_history" to KeyType.BOOLEAN,
+            "trakt_sync_lists" to KeyType.BOOLEAN,
             "simkl_scrobble_enabled" to KeyType.BOOLEAN,
+            "simkl_sync_watchlist" to KeyType.BOOLEAN,
+            "simkl_sync_history" to KeyType.BOOLEAN,
+            "supabase_cloud_sync_enabled" to KeyType.BOOLEAN,
+            "supabase_sync_playback" to KeyType.BOOLEAN,
+            "supabase_sync_watchlist" to KeyType.BOOLEAN,
+            "supabase_sync_playlists" to KeyType.BOOLEAN,
+            "supabase_sync_settings" to KeyType.BOOLEAN,
+            "supabase_sync_addons" to KeyType.BOOLEAN,
             "debrid_enabled" to KeyType.BOOLEAN,
             "auto_skip_intro" to KeyType.BOOLEAN,
             "external_subtitles_enabled" to KeyType.BOOLEAN,
@@ -117,6 +138,9 @@ class ConfigurationBackupManager(private val context: Context) {
             "audio_passthrough_enabled" to KeyType.BOOLEAN,
             "auto_check_updates" to KeyType.BOOLEAN,
             "include_prereleases" to KeyType.BOOLEAN,
+            "p2p_streams_enabled" to KeyType.BOOLEAN,
+            "auto_cache_cleanup_enabled" to KeyType.BOOLEAN,
+            "auto_clear_p2p_on_exit" to KeyType.BOOLEAN,
 
             // Int preferences
             "seek_interval_seconds" to KeyType.INT,
@@ -127,10 +151,17 @@ class ConfigurationBackupManager(private val context: Context) {
             "countdown_next_episode_seconds" to KeyType.INT,
             "playback_buffer_size_mb" to KeyType.INT,
             "last_app_version_code" to KeyType.INT,
+            "max_cache_limit_mb" to KeyType.INT,
+            "cache_retention_days" to KeyType.INT,
 
             // Long preferences
+            "last_media_sync_timestamp" to KeyType.LONG,
+            "trakt_last_sync_timestamp" to KeyType.LONG,
+            "simkl_last_sync_timestamp" to KeyType.LONG,
             "last_update_check_timestamp" to KeyType.LONG,
             "last_donation_prompt_timestamp" to KeyType.LONG,
+            "last_cache_cleanup_timestamp" to KeyType.LONG,
+            "last_cache_reclaimed_bytes" to KeyType.LONG,
 
             // StringSet preferences
             "repository_urls" to KeyType.STRING_SET,
@@ -155,7 +186,10 @@ class ConfigurationBackupManager(private val context: Context) {
      */
     suspend fun exportConfigurationJson(): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val allPrefs = context.preferencesDataStore.data.first().asMap()
+            val allPrefs = context.preferencesDataStore.data
+                .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
+                .first()
+                .asMap()
             val jsonPrefs = JSONObject()
 
             for ((key, value) in allPrefs) {
@@ -461,6 +495,14 @@ class ConfigurationBackupManager(private val context: Context) {
                                     }
                                     prefsMap[longPreferencesKey(keyName)] = coerced
                                 }
+                                KeyType.FLOAT -> {
+                                    val coerced = when (rawValue) {
+                                        is Number -> rawValue.toFloat()
+                                        is String -> rawValue.toFloatOrNull() ?: 0f
+                                        else -> 0f
+                                    }
+                                    prefsMap[floatPreferencesKey(keyName)] = coerced
+                                }
                                 KeyType.STRING -> {
                                     prefsMap[stringPreferencesKey(keyName)] = rawValue.toString()
                                 }
@@ -477,10 +519,17 @@ class ConfigurationBackupManager(private val context: Context) {
                                 }
                             }
                         } else {
-                            // Dynamic fallback for custom or new keys
+                            // Dynamic fallback for custom or new keys (never downgrade timestamp/byte/ms counters to Int)
+                            val looksLongKey = keyName.endsWith("_timestamp") ||
+                                keyName.endsWith("_bytes") ||
+                                keyName.endsWith("_at_ms")
                             when (rawValue) {
                                 is Boolean -> prefsMap[booleanPreferencesKey(keyName)] = rawValue
-                                is Int -> prefsMap[intPreferencesKey(keyName)] = rawValue
+                                is Int -> if (looksLongKey) {
+                                    prefsMap[longPreferencesKey(keyName)] = rawValue.toLong()
+                                } else {
+                                    prefsMap[intPreferencesKey(keyName)] = rawValue
+                                }
                                 is Long -> prefsMap[longPreferencesKey(keyName)] = rawValue
                                 is Double -> prefsMap[floatPreferencesKey(keyName)] = rawValue.toFloat()
                                 is String -> prefsMap[stringPreferencesKey(keyName)] = rawValue
@@ -597,7 +646,9 @@ class ConfigurationBackupManager(private val context: Context) {
                     if (url.isNotBlank()) repoUrls.add(url)
                 }
             }
-            val storedRepoUrls = context.preferencesDataStore.data.first()[stringSetPreferencesKey("repository_urls")]
+            val storedRepoUrls = context.preferencesDataStore.data
+                .catch { ex -> if (ex is IOException) emit(emptyPreferences()) else throw ex }
+                .first()[stringSetPreferencesKey("repository_urls")]
             if (storedRepoUrls != null) {
                 repoUrls.addAll(storedRepoUrls)
             }
@@ -613,11 +664,12 @@ class ConfigurationBackupManager(private val context: Context) {
                 }
             }
 
-            // 10. Synchronize Content Region Preset in TmdbBridge
+            // 10. Synchronize Content Region Presets in TmdbBridge
+            val restoredPresetListRaw = jsonPrefs?.optString("content_region_presets", "")
             val restoredPresetId = jsonPrefs?.optString("content_region_preset", "")
-            if (!restoredPresetId.isNullOrBlank()) {
-                val preset = ContentRegionPreset.fromId(restoredPresetId)
-                TmdbBridge.activeRegionPreset = preset
+            if (!restoredPresetListRaw.isNullOrBlank() || !restoredPresetId.isNullOrBlank()) {
+                val presets = ContentRegionPreset.parseList(restoredPresetListRaw, restoredPresetId)
+                TmdbBridge.activeRegionPresets = presets
                 TmdbBridge.clearHomeCatalogCache()
             }
 

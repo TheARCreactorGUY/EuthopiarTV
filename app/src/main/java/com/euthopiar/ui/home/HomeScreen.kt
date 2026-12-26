@@ -265,6 +265,19 @@ fun HomeScreen(
     val windowDimensions = rememberWindowDimensions()
     val isReducedMotion = LocalReduceMotion.current
     val lazyListState = rememberLazyListState()
+    val shouldLoadMoreRails by remember {
+        derivedStateOf {
+            val lastVisible = lazyListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            val total = lazyListState.layoutInfo.totalItemsCount
+            total > 0 && lastVisible >= total - 3
+        }
+    }
+    val isHomeSuccess = uiState is HomeUiState.Success
+    LaunchedEffect(shouldLoadMoreRails, isHomeSuccess) {
+        if (shouldLoadMoreRails && isHomeSuccess && selectedTab != HomeFilterTab.ANIME) {
+            viewModel.loadMoreRails()
+        }
+    }
     val coroutineScope = rememberCoroutineScope()
     val navbarVisible = com.euthopiar.ui.navigation.LocalNavbarVisible.current
     val railFocusRequester = LocalTvRailFocusRequester.current

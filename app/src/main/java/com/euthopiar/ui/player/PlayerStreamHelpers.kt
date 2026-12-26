@@ -24,6 +24,12 @@ internal data class VideoTrackCandidate(
     val bitrate: Int?
 )
 
+internal data class UrlProbeResult(
+    val latencyMs: Long,
+    val healthCategory: ServerHealthCategory,
+    val seekability: SeekabilityStatus = SeekabilityStatus.UNKNOWN
+)
+
 /**
  * Pure stateless stream scoring, deduplication, container sniffing, metadata extraction,
  * and latency probing helpers extracted from [PlayerViewModel].
@@ -137,8 +143,10 @@ internal object PlayerStreamHelpers {
         option: ServerSourceOption,
         hasDebrid: Boolean,
         preferredQualityHeight: Int = 1080,
-        failedServerIds: Set<String> = emptySet()
+        failedServerIds: Set<String> = emptySet(),
+        preferredAudioLanguage: String? = null
     ): Double {
+        if (option.isCloudStream) return -5000.0
         var score = 0.0
         val src = option.streamSource
         val url = src.url.lowercase()
@@ -231,6 +239,13 @@ internal object PlayerStreamHelpers {
 
         if (isHeavyRemux) score -= 40.0
         if (isDvOnly) score -= 30.0
+
+        // Audio Language Preference Tier (exact > multi+preferred > multi generic > unknown > mismatch)
+        score += SmartStreamSelection.audioPreferenceScore(
+            audioLanguages = option.audioLanguages,
+            isMultiAudio = option.isMultiAudio,
+            preferredAudioCode = preferredAudioLanguage
+        )
         return score
     }
 
@@ -333,20 +348,30 @@ internal object PlayerStreamHelpers {
         seeders: Int? = null,
         isTorrent: Boolean = false,
         infoHash: String? = null,
+        container: StreamContainer = StreamContainer.AUTO,
         isLive: Boolean = false
-    ): Pair<Long, ServerHealthCategory> = withContext(Dispatchers.IO) {
+    ): UrlProbeResult = withContext(Dispatchers.IO) {
         val urlLower = url.lowercase()
-        if (isLive) return@withContext 100L to ServerHealthCategory.EXCELLENT
+        if (isLive) return@withContext UrlProbeResult(100L, ServerHealthCategory.EXCELLENT, SeekabilityStatus.SEEKABLE)
         if (isTorrent || !infoHash.isNullOrBlank() || extractP2pStreamRequest(url, infoHash) != null ||
             urlLower.startsWith("magnet:") || urlLower.startsWith("torrent:") || urlLower.startsWith("torrent://") ||
             urlLower.contains("127.0.0.1") || urlLower.contains("localhost") || urlLower.contains("[::1]")
         ) {
             val s = seeders ?: 0
-            return@withContext if (s >= 10) 250L to ServerHealthCategory.AVERAGE else 500L to ServerHealthCategory.POOR
+            val (estLatency, cat) = if (s >= 10) 250L to ServerHealthCategory.AVERAGE else 500L to ServerHealthCategory.POOR
+            return@withContext UrlProbeResult(estLatency, cat, SeekabilityStatus.UNKNOWN)
         }
+
+        val isAdaptiveKnown = container == StreamContainer.HLS ||
+            container == StreamContainer.DASH ||
+            urlLower.contains(".m3u8") ||
+            urlLower.contains(".mpd")
+
         val (cleanTargetUrl, extractedHeaders) = PlayerPlaybackNetworking.extractUrlAndInlineHeaders(url, headers)
         val safeHeaders = PlayerPlaybackNetworking.sanitizeHeaders(extractedHeaders)
         val start = System.currentTimeMillis()
+        var headResult: UrlProbeResult? = null
+
         try {
             val req = Request.Builder().url(cleanTargetUrl).head()
                 .apply { safeHeaders.forEach { (k, v) -> header(k, v) } }.build()
@@ -355,27 +380,74 @@ internal object PlayerStreamHelpers {
                     throw java.io.IOException("HEAD ${resp.code} fallback to Range GET")
                 }
                 if (!resp.isSuccessful && resp.code !in 200..399) {
-                    return@withContext 999L to ServerHealthCategory.UNWATCHABLE
+                    return@withContext UrlProbeResult(999L, ServerHealthCategory.UNWATCHABLE, SeekabilityStatus.UNKNOWN)
                 }
                 val duration = (System.currentTimeMillis() - start).coerceAtLeast(1L)
-                duration to healthForLatency(duration)
+                val cat = healthForLatency(duration)
+                val headSeekability = if (isAdaptiveKnown) {
+                    SeekabilityStatus.SEEKABLE
+                } else {
+                    SmartStreamSelection.evaluateHttpSeekability(
+                        statusCode = resp.code,
+                        acceptRangesHeader = resp.header("Accept-Ranges"),
+                        contentRangeHeader = resp.header("Content-Range"),
+                        contentTypeHeader = resp.header("Content-Type"),
+                        finalUrl = resp.request.url.toString(),
+                        wasRangeGet = false
+                    )
+                }
+                headResult = UrlProbeResult(duration, cat, headSeekability)
             }
         } catch (_: Exception) {
-            try {
-                val start2 = System.currentTimeMillis()
-                val req2 = Request.Builder().url(cleanTargetUrl).header("Range", "bytes=0-1024")
-                    .apply { safeHeaders.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) header(k, v) } }
-                    .build()
-                streamingHttpClient.newCall(req2).execute().use { resp2 ->
-                    if (!resp2.isSuccessful && resp2.code != 206 && resp2.code !in 200..399) {
-                        return@withContext 999L to ServerHealthCategory.UNWATCHABLE
-                    }
-                    val duration = (System.currentTimeMillis() - start2).coerceAtLeast(1L)
-                    duration to healthForLatency(duration)
-                }
-            } catch (_: Exception) {
-                999L to ServerHealthCategory.UNWATCHABLE
+            // Fall through to lightweight 2-byte Range GET below
+        }
+
+        headResult?.let { res ->
+            if (isAdaptiveKnown || res.seekability != SeekabilityStatus.UNKNOWN) {
+                return@withContext res
             }
+        }
+
+        // Lightweight 2-byte Range GET to detect non-seekable download servers (200 ignoring Range)
+        // and redirected hosts (e.g. addon Movies4U -> HubCloud / Google CDN). Zero body is read.
+        val call2 = try {
+            val req2 = Request.Builder()
+                .url(cleanTargetUrl)
+                .header("Range", "bytes=0-1")
+                .apply { safeHeaders.forEach { (k, v) -> if (!k.equals("Range", ignoreCase = true)) header(k, v) } }
+                .build()
+            streamingHttpClient.newCall(req2)
+        } catch (_: Exception) {
+            return@withContext headResult ?: UrlProbeResult(999L, ServerHealthCategory.UNWATCHABLE, SeekabilityStatus.UNKNOWN)
+        }
+
+        try {
+            val start2 = System.currentTimeMillis()
+            call2.execute().use { resp2 ->
+                val duration = headResult?.latencyMs ?: (System.currentTimeMillis() - start2).coerceAtLeast(1L)
+                if (!resp2.isSuccessful && resp2.code != 206 && resp2.code !in 200..399) {
+                    call2.cancel()
+                    return@withContext headResult ?: UrlProbeResult(999L, ServerHealthCategory.UNWATCHABLE, SeekabilityStatus.UNKNOWN)
+                }
+                val cat = headResult?.healthCategory ?: healthForLatency(duration)
+                val seekability = if (isAdaptiveKnown) {
+                    SeekabilityStatus.SEEKABLE
+                } else {
+                    SmartStreamSelection.evaluateHttpSeekability(
+                        statusCode = resp2.code,
+                        acceptRangesHeader = resp2.header("Accept-Ranges"),
+                        contentRangeHeader = resp2.header("Content-Range"),
+                        contentTypeHeader = resp2.header("Content-Type"),
+                        finalUrl = resp2.request.url.toString(),
+                        wasRangeGet = true
+                    )
+                }
+                call2.cancel()
+                UrlProbeResult(duration, cat, seekability)
+            }
+        } catch (_: Exception) {
+            call2.cancel()
+            headResult ?: UrlProbeResult(999L, ServerHealthCategory.UNWATCHABLE, SeekabilityStatus.UNKNOWN)
         }
     }
 
@@ -421,7 +493,8 @@ internal object PlayerStreamHelpers {
         options: List<ServerSourceOption>,
         hasDebrid: Boolean,
         sortPrefHeight: Int,
-        failedServerIds: Set<String>
+        failedServerIds: Set<String>,
+        preferredAudioLanguage: String? = null
     ): List<ServerSourceOption> {
         if (options.isEmpty()) return emptyList()
         val transportGroups = options.groupBy { computeTransportKey(it.streamSource) }
@@ -458,6 +531,28 @@ internal object PlayerStreamHelpers {
                 val mergedHdr = group.firstNotNullOfOrNull { it.hdrType?.takeIf { h -> h.isNotBlank() } } ?: best.hdrType
                 val mergedCodec = group.firstNotNullOfOrNull { it.codec?.takeIf { c -> c.isNotBlank() } } ?: best.codec
                 val mergedAudioBadge = group.firstNotNullOfOrNull { it.audioBadge?.takeIf { a -> a.isNotBlank() } } ?: best.audioBadge
+                val mergedAudioFormat = group.firstNotNullOfOrNull { it.audioFormat?.takeIf { a -> a.isNotBlank() } } ?: best.audioFormat
+                val mergedSourceType = group.firstNotNullOfOrNull { it.sourceType?.takeIf { st -> st.isNotBlank() } } ?: best.sourceType
+                val mergedLanguageBadge = group.firstNotNullOfOrNull { it.languageBadge?.takeIf { l -> l.isNotBlank() } } ?: best.languageBadge
+                val mergedStreamTypeBadge = group.firstNotNullOfOrNull { it.streamTypeBadge?.takeIf { s -> s.isNotBlank() } } ?: best.streamTypeBadge
+                val mergedPrimaryServer = group.firstNotNullOfOrNull { it.primaryServer?.takeIf { p -> p.isNotBlank() } } ?: best.primaryServer
+                val mergedSubServer = group.firstNotNullOfOrNull { it.subServer?.takeIf { s -> s.isNotBlank() } } ?: best.subServer
+                val mergedDescription = group.firstNotNullOfOrNull { it.description?.takeIf { d -> d.isNotBlank() } } ?: best.description
+                val mergedTags = group.flatMap { it.technicalTags }.distinctBy { it.uppercase(Locale.US) }
+                val mergedAudioLangs = group.flatMap { it.audioLanguages }.distinct()
+                val mergedIsMulti = group.any { it.isMultiAudio } ||
+                    SmartStreamSelection.isMultiAudioFlagged(mergedAudioLangs, false)
+                val mergedIsCloud = group.any {
+                    SmartStreamSelection.hasAcceptRangesNone(it.streamSource.responseHeaders)
+                } || SmartStreamSelection.isCloudDownloadStream(
+                    url = best.streamSource.url,
+                    container = best.streamSource.container,
+                    responseHeaders = best.streamSource.responseHeaders,
+                    isLive = best.streamSource.isLive,
+                    isSequentialFlag = group.any { it.streamSource.isSequential } &&
+                        !SmartStreamSelection.isSeekableAllowedCloudHost(best.streamSource.url),
+                    sourceLabel = listOfNotNull(mergedPrimaryServer, mergedSubServer, best.serverName, mergedDescription).joinToString(" ")
+                )
 
                 best.copy(
                     size = mergedSize,
@@ -467,23 +562,47 @@ internal object PlayerStreamHelpers {
                     hdrType = mergedHdr,
                     codec = mergedCodec,
                     audioBadge = mergedAudioBadge,
-                    addonNames = if (aggregatedAddons.isNotEmpty()) aggregatedAddons else best.addonNames
+                    addonNames = if (aggregatedAddons.isNotEmpty()) aggregatedAddons else best.addonNames,
+                    primaryServer = mergedPrimaryServer,
+                    subServer = mergedSubServer,
+                    streamTypeBadge = mergedStreamTypeBadge,
+                    audioFormat = mergedAudioFormat,
+                    sourceType = mergedSourceType,
+                    technicalTags = if (mergedTags.isNotEmpty()) mergedTags else best.technicalTags,
+                    languageBadge = mergedLanguageBadge,
+                    description = mergedDescription,
+                    isCloudStream = mergedIsCloud,
+                    audioLanguages = mergedAudioLangs,
+                    isMultiAudio = mergedIsMulti
                 )
             }
         }
 
         val userScores: Map<String, Double> = tier1Deduped.associate { opt ->
             val cachedBonus = if (hasDebrid && (opt.isCached || opt.streamSource.isCached)) 150.0 else 0.0
-            opt.id to (scoreServerForInitialAutoPlay(opt, hasDebrid, sortPrefHeight, failedServerIds) + cachedBonus)
+            opt.id to (scoreServerForInitialAutoPlay(opt, hasDebrid, sortPrefHeight, failedServerIds, preferredAudioLanguage) + cachedBonus)
         }
         return tier1Deduped.sortedWith(
             compareBy<ServerSourceOption> { opt ->
+                if (opt.isCloudStream) 1 else 0
+            }.thenBy { opt ->
                 val m = opt.streamSource.matchScore
                 when {
                     m >= 0.80 -> 0
                     m >= 0.65 -> 1
                     else -> 2
                 }
+            }.thenByDescending { opt ->
+                val prefAudio = preferredAudioLanguage
+                if (!prefAudio.isNullOrBlank() && prefAudio != "auto") {
+                    when (SmartStreamSelection.resolveAudioMatchTier(opt.audioLanguages, opt.isMultiAudio, prefAudio)) {
+                        AudioMatchTier.EXACT -> 4
+                        AudioMatchTier.MULTI_EXPLICIT -> 3
+                        AudioMatchTier.MULTI_GENERIC -> 2
+                        AudioMatchTier.UNKNOWN -> 1
+                        AudioMatchTier.MISMATCH -> 0
+                    }
+                } else 0
             }.thenBy { opt ->
                 val res = opt.resolutionLabel.lowercase()
                 when {
@@ -586,14 +705,19 @@ internal object PlayerStreamHelpers {
             primaryServer = s.primaryServer,
             subServer = s.subServer
         )
-        val parsedLangs = if (s.audioTracks.isNotEmpty()) {
-            s.audioTracks.map { it.isoCode.ifBlank { it.languageName } }
-        } else {
+        val parsedLangs = buildList {
+            if (s.audioTracks.isNotEmpty()) {
+                s.audioTracks.forEach { add(it.isoCode.ifBlank { it.languageName }) }
+            }
+            s.audioLanguages.forEach { add(it) }
             AudioLanguageDiscovery.parseAudioLanguagesFromMetadata(
                 listOfNotNull(cleanServerName, s.description, s.language, s.url).joinToString(" "),
                 originalLanguage ?: if (mediaType == MediaType.ANIME) "ja" else null
-            )
-        }
+            ).forEach { add(it) }
+        }.mapNotNull {
+            AudioLanguageDiscovery.normalizeLanguageCode(it) ?: it.trim().uppercase(Locale.US).takeIf { code -> code.length in 2..6 && code != "UND" }
+        }.distinct()
+        val isMultiAudio = SmartStreamSelection.isMultiAudioFlagged(parsedLangs, s.isMultiAudio)
         val aBadge = AudioLanguageDiscovery.formatLanguageBadges(parsedLangs)
         val compactLanguageBadge = formatCompactLanguageBadge(parsedLangs, aBadge)
 
@@ -641,6 +765,14 @@ internal object PlayerStreamHelpers {
             .distinctBy { it.uppercase(Locale.US) }
 
         val streamTypeBadge = resolveStreamTypeBadge(s, isTorrent)
+        val isCloudStream = !isTorrent && !s.isLive && SmartStreamSelection.isCloudDownloadStream(
+            url = s.url,
+            container = s.container,
+            responseHeaders = s.responseHeaders,
+            isLive = s.isLive,
+            isSequentialFlag = s.isSequential,
+            sourceLabel = listOfNotNull(resolvedPrimaryServer, resolvedSubServer, cleanServerName, s.sourceType, s.description).joinToString(" ")
+        )
 
         return ServerSourceOption(
             id = "server_${sIndex}_${s.url.hashCode()}",
@@ -667,7 +799,10 @@ internal object PlayerStreamHelpers {
             sourceType = parsedSourceType,
             technicalTags = mergedTags,
             languageBadge = compactLanguageBadge,
-            description = s.description?.trim()?.takeIf { it.isNotBlank() }
+            description = s.description?.trim()?.takeIf { it.isNotBlank() },
+            isCloudStream = isCloudStream,
+            audioLanguages = parsedLangs,
+            isMultiAudio = isMultiAudio
         )
     }
 

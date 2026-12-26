@@ -59,7 +59,10 @@ data class ServerSourceOption(
     val sourceType: String? = null,
     val technicalTags: List<String> = emptyList(),
     val languageBadge: String? = null,
-    val description: String? = null
+    val description: String? = null,
+    val isCloudStream: Boolean = false,
+    val audioLanguages: List<String> = emptyList(),
+    val isMultiAudio: Boolean = false
 )
 
 data class VideoQualityOption(
@@ -128,6 +131,11 @@ data class PlayerUiState(
     val playbackSpeed: Float = 1.0f,
     val isFastForwarding2x: Boolean = false,
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
+    val videoDecoderMode: VideoDecoderMode = VideoDecoderMode.AUTO,
+    val activeVideoDecoderName: String? = null,
+    val audioDecoderMode: AudioDecoderMode = AudioDecoderMode.AUTO,
+    val activeAudioDecoderName: String? = null,
+    val playerInstanceVersion: Int = 0,
     val controlsVisible: Boolean = true,
     val hasPrevEpisode: Boolean = false,
     val hasNextEpisode: Boolean = false,
@@ -190,7 +198,10 @@ data class PlayerUiState(
     val prePlayCountdownRemainingSeconds: Int = 15,
     val isPrePlayAutoPlayPaused: Boolean = false,
     val prePlayBestServer: ServerSourceOption? = null,
-    val isPrePlayBestServerLocked: Boolean = false
+    val isPrePlayBestServerLocked: Boolean = false,
+    val preferredAudioLanguageCode: String = "en",
+    val preferredQualityLabel: String = "Auto",
+    val onlyCloudStreamsFound: Boolean = false
 )
 
 @Immutable

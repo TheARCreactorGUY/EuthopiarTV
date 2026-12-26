@@ -53,6 +53,29 @@ internal fun PlayerViewModel.loadStreamImpl(
         isTvMode = true
     }
     val isTv = (type == MediaType.TV_SERIES || type == MediaType.ANIME) && type != MediaType.LIVE_TV
+    val isSameShowTransition = isTv && !currentMediaId.isNullOrBlank() && currentMediaId == mediaId
+    hasExitedPlayer.set(false)
+    unseekableNoticeShown = false
+    shorterCutNoticeShown = false
+    awaitingReadySettle = false
+    readySettleElapsedMs = 0L
+    attemptedSoftwareFallbackForCurrentSource = false
+    attemptedFfmpegAudioFallbackForCurrentSource = false
+    if (!isSameShowTransition) {
+        currentOriginalLanguage = null
+        sessionServerPositions.clear()
+    }
+    val nextSessionSpeed = if (isSameShowTransition) pre2xSpeed.coerceIn(0.25f, 3.0f) else 1.0f
+    val requestedEpisodeKey = "${mediaId}_s${season ?: 0}_e${episode ?: 0}"
+    val consumedPreloadedStreams = if (preloadedNextEpisodeKey == requestedEpisodeKey && preloadedNextEpisodeStreams.isNotEmpty()) {
+        preloadedNextEpisodeStreams
+    } else {
+        emptyList()
+    }
+    preloadedNextEpisodeJob?.cancel()
+    preloadedNextEpisodeJob = null
+    preloadedNextEpisodeKey = null
+    preloadedNextEpisodeStreams = emptyList()
     val targetEpisodeData = when {
         isTv && season != null && episode != null -> {
             if (!episodeData.isNullOrBlank() && episodeData.contains(":")) episodeData else "$mediaId:$season:$episode"
@@ -85,11 +108,17 @@ internal fun PlayerViewModel.loadStreamImpl(
     currentAniSkipTimestamps = null
     currentImdbId = Regex("""tt\d+""").find("$mediaId $targetEpisodeData")?.value
 
-    // Check in-memory TMDB enriched cache (0ms lookup, 0 network bytes)
+    // Check in-memory TMDB enriched & catalog caches (0ms lookup, 0 network bytes)
     val cachedEnriched = com.euthopiar.core.util.TmdbBridge.getCachedEnrichedDetails(mediaId, isTv)
+    val cachedCatalogItem = com.euthopiar.core.util.TmdbBridge.getCachedCatalogItem(mediaId, isTv)
+    val cachedLogo = cachedEnriched?.logoUrl?.takeIf { it.isNotBlank() }
+        ?: cachedCatalogItem?.logoUrl?.takeIf { it.isNotBlank() }
+        ?: com.euthopiar.core.util.TmdbBridge.getCachedLogo(mediaId, isTv)
     currentPosterUrl = cachedEnriched?.posterUrl?.takeIf { it.isNotBlank() }
+        ?: cachedCatalogItem?.posterUrl?.takeIf { it.isNotBlank() }
         ?: handoffArgs?.posterUrl?.takeIf { it.isNotBlank() }
     currentBackdropUrl = cachedEnriched?.backdropUrl?.takeIf { it.isNotBlank() }
+        ?: cachedCatalogItem?.backdropUrl?.takeIf { it.isNotBlank() }
         ?: handoffArgs?.backdropUrl?.takeIf { it.isNotBlank() }
         ?: currentPosterUrl
     if (cachedEnriched != null) {
@@ -102,6 +131,8 @@ internal fun PlayerViewModel.loadStreamImpl(
         if (currentYear == null && (cachedEnriched.premiereYear != null || cachedEnriched.year != null)) {
             currentYear = cachedEnriched.premiereYear ?: cachedEnriched.year
         }
+    } else if (currentYear == null && cachedCatalogItem?.year != null) {
+        currentYear = cachedCatalogItem.year
     }
 
     if (isTv && episode != null) {
@@ -132,9 +163,11 @@ internal fun PlayerViewModel.loadStreamImpl(
     } catch (_: Throwable) {}
     p2pStateJob?.cancel()
     streamJob?.cancel()
+    episodeProgressJob?.cancel()
     subtitleJob?.cancel()
     scrubCommitJob?.cancel()
     seasonEnrichJob?.cancel()
+    currentLoadedDetail = null
     isConfirmingPrePlaySelection.set(false)
     _tvTimeline.value = TvPlaybackTimeline()
     lastReportedTracks = null
@@ -143,31 +176,31 @@ internal fun PlayerViewModel.loadStreamImpl(
     lastReportedAudioFormat = null
     exoPlayer?.stop()
     exoPlayer?.clearMediaItems()
-    exoPlayer?.playbackParameters = PlaybackParameters(1.0f)
-    pre2xSpeed = 1.0f
+    exoPlayer?.playbackParameters = PlaybackParameters(nextSessionSpeed)
+    pre2xSpeed = nextSessionSpeed
     activeSubtitleCues = emptyList()
     _currentSubtitleCue.value = null
     hasDismissedSkipOutro = false
     _uiState.update {
         it.copy(
-            playbackSpeed = 1.0f,
+            playbackSpeed = nextSessionSpeed,
             isLoading = true,
             isBuffering = true,
             userError = null,
             errorMessage = null,
             mediaType = type,
             isLiveStream = (type == MediaType.LIVE_TV),
-            mediaTitle = title ?: cachedEnriched?.title ?: mediaId,
-            backdropUrl = currentBackdropUrl ?: cachedEnriched?.backdropUrl,
-            posterUrl = currentPosterUrl ?: cachedEnriched?.posterUrl,
-            logoUrl = cachedEnriched?.logoUrl,
-            genres = cachedEnriched?.genres ?: emptyList(),
-            rating = cachedEnriched?.rating,
+            mediaTitle = title ?: cachedEnriched?.title ?: cachedCatalogItem?.title ?: mediaId,
+            backdropUrl = currentBackdropUrl ?: cachedEnriched?.backdropUrl ?: cachedCatalogItem?.backdropUrl,
+            posterUrl = currentPosterUrl ?: cachedEnriched?.posterUrl ?: cachedCatalogItem?.posterUrl,
+            logoUrl = cachedLogo,
+            genres = cachedEnriched?.genres?.takeIf { g -> g.isNotEmpty() } ?: cachedCatalogItem?.genres ?: emptyList(),
+            rating = cachedEnriched?.rating ?: cachedCatalogItem?.rating,
             rottenTomatoesRating = cachedEnriched?.rottenTomatoesRating,
-            contentRating = cachedEnriched?.contentRating,
-            releaseYear = cachedEnriched?.year ?: currentYear,
+            contentRating = cachedEnriched?.contentRating ?: cachedCatalogItem?.contentRating,
+            releaseYear = cachedEnriched?.year ?: cachedCatalogItem?.year ?: currentYear,
             runtimeLabel = cachedEnriched?.duration,
-            synopsis = cachedEnriched?.synopsis,
+            synopsis = cachedEnriched?.synopsis ?: cachedCatalogItem?.description,
             seasonNames = cachedEnriched?.seasonNames ?: emptyMap(),
             seasonYears = cachedEnriched?.seasonYears ?: emptyMap(),
             episodeTitle = if (isTv) epTitle else null,
@@ -198,6 +231,7 @@ internal fun PlayerViewModel.loadStreamImpl(
             isPlaying = false,
             hasRenderedFirstFrame = false,
             isOfflinePlayback = false,
+            onlyCloudStreamsFound = false,
             isPrePlaySourceSelectionActive = startInPrePlaySelection,
             prePlayElapsedSeconds = 0,
             prePlayCountdownRemainingSeconds = 15,
@@ -211,7 +245,8 @@ internal fun PlayerViewModel.loadStreamImpl(
     }
 
     streamJob = viewModelScope.launch(Dispatchers.IO) {
-        val historyId = PlaybackHistoryEntity.buildId(provider, mediaId, season, episode)
+        val activeProfileId = com.euthopiar.data.profile.ProfileManager.getInstance(getApplication()).activeProfile.value?.id ?: "default_user"
+        val historyId = PlaybackHistoryEntity.buildId(provider, mediaId, season, episode, activeProfileId)
         val legacyId = if (isTv && season != null && episode != null) "${mediaId}_s${season}_e${episode}" else mediaId
         val savedProgress = libraryRepository.getPlaybackProgress(historyId, provider, mediaId, season, episode)
             ?: libraryRepository.getPlaybackProgress(legacyId)
@@ -223,25 +258,70 @@ internal fun PlayerViewModel.loadStreamImpl(
                 currentBackdropUrl = savedProgress.backdropUrl?.takeIf { it.isNotBlank() } ?: savedProgress.posterUrl?.takeIf { it.isNotBlank() }
             }
         }
+        val effectiveEnriched = cachedEnriched
+            ?: com.euthopiar.core.util.TmdbBridge.loadCachedEnrichedDetails(mediaId, isTv)
+        val initialMetadataRuntimeMs = (effectiveEnriched?.runtimeMinutes?.takeIf { it > 0 }?.toLong() ?: 0L) * 60_000L
         val handoffPos = handoffArgs?.initialPositionMs?.takeIf { it > 0L }
-        val resumePosition = handoffPos ?: if (savedProgress != null && savedProgress.currentPositionMs > 5000L && !savedProgress.isCompleted) {
-            savedProgress.currentPositionMs
-        } else {
-            null
-        }
+        val savedPosForGuard = handoffPos
+            ?: if (savedProgress != null && !savedProgress.isCompleted) savedProgress.currentPositionMs else 0L
+        resumeGuard.beginSession(
+            savedPositionMs = savedPosForGuard,
+            savedDurationMs = savedProgress?.durationMs ?: 0L,
+            metadataDurationMs = initialMetadataRuntimeMs
+        )
+        val resumePosition = handoffPos ?: resumeGuard.coldResumeTargetMs
         pendingInitialResumePosition = resumePosition
+        if (cachedEnriched == null && effectiveEnriched != null) {
+            if (currentImdbId == null && !effectiveEnriched.imdbId.isNullOrBlank()) {
+                currentImdbId = effectiveEnriched.imdbId
+            }
+            if (currentOriginalLanguage == null && !effectiveEnriched.originalLanguage.isNullOrBlank()) {
+                currentOriginalLanguage = effectiveEnriched.originalLanguage
+            }
+            if (currentYear == null && (effectiveEnriched.premiereYear != null || effectiveEnriched.year != null)) {
+                currentYear = effectiveEnriched.premiereYear ?: effectiveEnriched.year
+            }
+            currentPosterUrl = effectiveEnriched.posterUrl?.takeIf { it.isNotBlank() } ?: currentPosterUrl
+            currentBackdropUrl = effectiveEnriched.backdropUrl?.takeIf { it.isNotBlank() }
+                ?: currentBackdropUrl
+                ?: currentPosterUrl
+            _uiState.update {
+                it.copy(
+                    mediaTitle = title ?: effectiveEnriched.title.ifBlank { it.mediaTitle },
+                    backdropUrl = currentBackdropUrl ?: it.backdropUrl,
+                    posterUrl = currentPosterUrl ?: it.posterUrl,
+                    logoUrl = effectiveEnriched.logoUrl?.takeIf { l -> l.isNotBlank() } ?: it.logoUrl,
+                    genres = effectiveEnriched.genres.ifEmpty { it.genres },
+                    rating = effectiveEnriched.rating ?: it.rating,
+                    rottenTomatoesRating = effectiveEnriched.rottenTomatoesRating ?: it.rottenTomatoesRating,
+                    contentRating = effectiveEnriched.contentRating ?: it.contentRating,
+                    releaseYear = effectiveEnriched.year ?: it.releaseYear,
+                    runtimeLabel = effectiveEnriched.duration ?: it.runtimeLabel,
+                    synopsis = effectiveEnriched.synopsis ?: it.synopsis,
+                    seasonNames = effectiveEnriched.seasonNames.ifEmpty { it.seasonNames },
+                    seasonYears = effectiveEnriched.seasonYears.ifEmpty { it.seasonYears }
+                )
+            }
+        }
 
         if (isTv) {
             _uiState.update { it.copy(isEpisodesLoading = true) }
             launch {
                 try {
-                    val detail = repository.getDetails(mediaId, type, provider)
+                    val detail = repository.getDetails(mediaId, type, provider, preferredSeason = season)
+                    currentLoadedDetail = detail
                     loadedEpisodes = detail.episodes
                     val seasons = detail.episodes.map { it.seasonNumber }.distinct().sorted()
                     val curSeason = season ?: 1
                     val curEpisode = episode ?: 1
                     val currentEpItem = loadedEpisodes.firstOrNull {
                         it.seasonNumber == curSeason && it.episodeNumber == curEpisode
+                    }
+                    val epExpectedMs = StreamDurationGuard.parseDurationTextToMs(currentEpItem?.duration)
+                        .takeIf { it > 0L }
+                        ?: StreamDurationGuard.parseDurationTextToMs(detail.duration)
+                    if (epExpectedMs > resumeGuard.expectedDurationMs) {
+                        resumeGuard.updateExpectedDurationMs(epExpectedMs)
                     }
                     val nextEp = findNextEpisode(loadedEpisodes, curSeason, curEpisode)
                     val prevEp = findPrevEpisode(loadedEpisodes, curSeason, curEpisode)
@@ -253,18 +333,18 @@ internal fun PlayerViewModel.loadStreamImpl(
                         it.copy(
                             mediaTitle = detail.title.ifBlank { it.mediaTitle },
                             episodeTitle = currentEpItem?.title ?: it.episodeTitle,
-                            logoUrl = detail.logoUrl ?: cachedEnriched?.logoUrl ?: it.logoUrl,
-                            genres = if (detail.genres.isNotEmpty()) detail.genres else (cachedEnriched?.genres ?: it.genres),
-                            rating = detail.rating ?: cachedEnriched?.rating ?: it.rating,
-                            rottenTomatoesRating = detail.rottenTomatoesRating ?: cachedEnriched?.rottenTomatoesRating ?: it.rottenTomatoesRating,
-                            contentRating = detail.contentRating ?: cachedEnriched?.contentRating ?: it.contentRating,
-                            releaseYear = detail.year ?: cachedEnriched?.year ?: it.releaseYear,
+                            logoUrl = detail.logoUrl ?: effectiveEnriched?.logoUrl ?: it.logoUrl,
+                            genres = if (detail.genres.isNotEmpty()) detail.genres else (effectiveEnriched?.genres ?: it.genres),
+                            rating = detail.rating ?: effectiveEnriched?.rating ?: it.rating,
+                            rottenTomatoesRating = detail.rottenTomatoesRating ?: effectiveEnriched?.rottenTomatoesRating ?: it.rottenTomatoesRating,
+                            contentRating = detail.contentRating ?: effectiveEnriched?.contentRating ?: it.contentRating,
+                            releaseYear = detail.year ?: effectiveEnriched?.year ?: it.releaseYear,
                             runtimeLabel = currentEpItem?.duration?.takeIf { d -> d.isNotBlank() }
-                                ?: detail.duration ?: cachedEnriched?.duration ?: it.runtimeLabel,
+                                ?: detail.duration ?: effectiveEnriched?.duration ?: it.runtimeLabel,
                             synopsis = currentEpItem?.description?.takeIf { s -> s.isNotBlank() }
-                                ?: detail.synopsis ?: cachedEnriched?.synopsis ?: it.synopsis,
-                            seasonNames = detail.seasonNames.ifEmpty { cachedEnriched?.seasonNames ?: it.seasonNames },
-                            seasonYears = detail.seasonYears.ifEmpty { cachedEnriched?.seasonYears ?: it.seasonYears },
+                                ?: detail.synopsis ?: effectiveEnriched?.synopsis ?: it.synopsis,
+                            seasonNames = detail.seasonNames.ifEmpty { effectiveEnriched?.seasonNames ?: it.seasonNames },
+                            seasonYears = detail.seasonYears.ifEmpty { effectiveEnriched?.seasonYears ?: it.seasonYears },
                             hasNextEpisode = nextEp != null,
                             upNextEpisode = nextEp,
                             hasPrevEpisode = prevEp != null,
@@ -280,7 +360,8 @@ internal fun PlayerViewModel.loadStreamImpl(
                     _uiState.update { it.copy(isEpisodesLoading = false) }
                 }
             }
-            launch {
+            episodeProgressJob?.cancel()
+            episodeProgressJob = viewModelScope.launch(Dispatchers.IO) {
                 libraryRepository.getPlaybackForMedia(mediaId).collect { list ->
                     val map = list.mapNotNull { item ->
                         val s = item.seasonNumber
@@ -294,20 +375,24 @@ internal fun PlayerViewModel.loadStreamImpl(
             launch {
                 try {
                     val detail = repository.getDetails(mediaId, type, provider)
+                    val movieExpectedMs = StreamDurationGuard.parseDurationTextToMs(detail.duration)
+                    if (movieExpectedMs > resumeGuard.expectedDurationMs) {
+                        resumeGuard.updateExpectedDurationMs(movieExpectedMs)
+                    }
                     currentPosterUrl = detail.posterUrl?.takeIf { it.isNotBlank() } ?: currentPosterUrl
                     currentBackdropUrl = (detail.backdropUrl ?: detail.posterUrl)?.takeIf { it.isNotBlank() } ?: currentBackdropUrl
                     _uiState.update {
                         it.copy(
                             mediaTitle = detail.title.ifBlank { it.mediaTitle },
                             episodeTitle = null,
-                            logoUrl = detail.logoUrl ?: cachedEnriched?.logoUrl ?: it.logoUrl,
-                            genres = if (detail.genres.isNotEmpty()) detail.genres else (cachedEnriched?.genres ?: it.genres),
-                            rating = detail.rating ?: cachedEnriched?.rating ?: it.rating,
-                            rottenTomatoesRating = detail.rottenTomatoesRating ?: cachedEnriched?.rottenTomatoesRating ?: it.rottenTomatoesRating,
-                            contentRating = detail.contentRating ?: cachedEnriched?.contentRating ?: it.contentRating,
-                            releaseYear = detail.year ?: cachedEnriched?.year ?: it.releaseYear,
-                            runtimeLabel = detail.duration ?: cachedEnriched?.duration ?: it.runtimeLabel,
-                            synopsis = detail.synopsis ?: cachedEnriched?.synopsis ?: it.synopsis,
+                            logoUrl = detail.logoUrl ?: effectiveEnriched?.logoUrl ?: it.logoUrl,
+                            genres = if (detail.genres.isNotEmpty()) detail.genres else (effectiveEnriched?.genres ?: it.genres),
+                            rating = detail.rating ?: effectiveEnriched?.rating ?: it.rating,
+                            rottenTomatoesRating = detail.rottenTomatoesRating ?: effectiveEnriched?.rottenTomatoesRating ?: it.rottenTomatoesRating,
+                            contentRating = detail.contentRating ?: effectiveEnriched?.contentRating ?: it.contentRating,
+                            releaseYear = detail.year ?: effectiveEnriched?.year ?: it.releaseYear,
+                            runtimeLabel = detail.duration ?: effectiveEnriched?.duration ?: it.runtimeLabel,
+                            synopsis = detail.synopsis ?: effectiveEnriched?.synopsis ?: it.synopsis,
                             seasonNumber = null,
                             episodeNumber = null,
                             hasNextEpisode = false,
@@ -369,8 +454,10 @@ internal fun PlayerViewModel.loadStreamImpl(
             if (localFile == null || !localFile.exists() || (!localFile.isDirectory && localFile.length() <= 0L)) {
                 try {
                     val dir = com.euthopiar.download.DownloadEngine(getApplication()).getDownloadDirectory()
+                    val safeId = com.euthopiar.download.DownloadEngine.sanitizeFileId(downloadedItem.id)
                     val candidate = dir.listFiles()?.firstOrNull { f ->
-                        f.name.contains(downloadedItem.id, ignoreCase = true) && !f.name.endsWith(".part") &&
+                        (f.name.contains(downloadedItem.id, ignoreCase = true) || f.name.contains(safeId, ignoreCase = true)) &&
+                                !f.name.endsWith(".part") &&
                                 (if (f.isDirectory) java.io.File(f, "index.m3u8").exists() else f.length() > 0L)
                     }
                     if (candidate != null) {
@@ -388,8 +475,18 @@ internal fun PlayerViewModel.loadStreamImpl(
             if (hasLocalFile && localFile != null) {
                 if (localFile.name.endsWith(".m3u8", ignoreCase = true) || localFile.name.contains("index.m3u8")) {
                     try {
+                        val rawPlaylist = localFile.readText()
+                        val normalizedPlaylist = com.euthopiar.download.DownloadEngine.normalizeDownloadedHlsPlaylistToVod(rawPlaylist)
+                        if (normalizedPlaylist != rawPlaylist) {
+                            val tmpPlaylist = java.io.File(localFile.parentFile, "${localFile.name}.tmp")
+                            tmpPlaylist.writeText(normalizedPlaylist)
+                            if (!tmpPlaylist.renameTo(localFile)) {
+                                localFile.writeText(normalizedPlaylist)
+                            }
+                            tmpPlaylist.delete()
+                        }
                         var sumDuration = 0.0
-                        localFile.forEachLine { line ->
+                        normalizedPlaylist.lineSequence().forEach { line ->
                             if (line.startsWith("#EXTINF:")) {
                                 val sec = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
                                 sumDuration += sec
@@ -517,6 +614,51 @@ internal fun PlayerViewModel.loadStreamImpl(
                 MediaType.MOVIE -> "movie"
             }
 
+            if (consumedPreloadedStreams.isNotEmpty() && !hasStartedPlayback) {
+                val preloadedOptions = consumedPreloadedStreams.mapIndexed { idx, s ->
+                    collectedStreams.add(s)
+                    PlayerStreamHelpers.createServerSourceOption(
+                        s = s,
+                        sIndex = idx + 1,
+                        originalLanguage = currentOriginalLanguage,
+                        mediaType = currentType,
+                        hasDebrid = hasDebrid
+                    )
+                }
+                streamResult = StreamResult(collectedStreams, collectedSubtitles)
+                val sortedPreloaded = deduplicateAndSortServers(preloadedOptions, hasDebrid = hasDebrid)
+                if (_uiState.value.isPrePlaySourceSelectionActive) {
+                    _uiState.update { state ->
+                        state.copy(
+                            availableServers = deduplicateAndSortServers(state.availableServers + sortedPreloaded, hasDebrid = hasDebrid),
+                            onlyCloudStreamsFound = if (sortedPreloaded.any { !it.isCloudStream }) false else state.onlyCloudStreamsFound
+                        )
+                    }
+                    sortedPreloaded.take(12).forEach { probeServerLatency(it) }
+                } else {
+                    val prefHeight = qualityPreferenceHeight(preferencesRepository.defaultQuality.firstOrNull() ?: "Auto")
+                    val bestPreloaded = pickBestAutoPlayCandidateImpl(sortedPreloaded, hasDebrid, prefHeight)
+                    if (bestPreloaded != null) {
+                        hasStartedPlayback = true
+                        playbackStartTimestampMs = System.currentTimeMillis()
+                        withContext(Dispatchers.Main) {
+                            _uiState.update {
+                                it.copy(
+                                    isLoading = false,
+                                    userError = null,
+                                    errorMessage = null,
+                                    onlyCloudStreamsFound = false,
+                                    availableServers = sortedPreloaded,
+                                    selectedServer = bestPreloaded
+                                )
+                            }
+                            playStreamSource(bestPreloaded.streamSource, collectedSubtitles, seekToPosition = resumePosition)
+                        }
+                        rebuildUnifiedQualityOptions()
+                    }
+                }
+            }
+
             repository.getStreamFlow(
                 episodeData = targetEpisodeData,
                 providerName = provider,
@@ -551,11 +693,12 @@ internal fun PlayerViewModel.loadStreamImpl(
                                     updatedList.find { it.id == state.selectedServer?.id }
                                         ?: updatedList.find { PlayerStreamHelpers.computeTransportKey(it.streamSource) == state.selectedServer?.let { s -> PlayerStreamHelpers.computeTransportKey(s.streamSource) } }
                                         ?: state.selectedServer
-                                        ?: option
+                                        ?: option.takeUnless { it.isCloudStream }
                                 }
                                 state.copy(
                                     availableServers = updatedList,
-                                    selectedServer = updatedSelected
+                                    selectedServer = updatedSelected,
+                                    onlyCloudStreamsFound = if (!option.isCloudStream) false else state.onlyCloudStreamsFound
                                 )
                             }
                             rebuildUnifiedQualityOptions()
@@ -575,13 +718,13 @@ internal fun PlayerViewModel.loadStreamImpl(
                                 return@collect
                             }
 
-                            // FAST PLAYBACK: Readiness Window (450ms) & Auto-Start
+                            // FAST PLAYBACK: Readiness Window (450ms) & Auto-Start (never auto-plays cloud download streams)
                             val curSelected = _uiState.value.selectedServer
                             if (curSelected?.id == "handoff_direct" && curSelected.id !in failedServerIds) {
                                 return@collect
                             }
                             val needsStart = !userExplicitServerSelection && (!hasStartedPlayback || _uiState.value.errorMessage != null || _uiState.value.userError != null || (curSelected != null && curSelected.id in failedServerIds))
-                            if (needsStart) {
+                            if (needsStart && !option.isCloudStream) {
                                 val prefQualityStr = preferencesRepository.defaultQuality.firstOrNull() ?: "Auto"
                                 val prefHeight = qualityPreferenceHeight(prefQualityStr)
 
@@ -592,7 +735,7 @@ internal fun PlayerViewModel.loadStreamImpl(
                                     hasStartedPlayback = true
                                     playbackStartTimestampMs = System.currentTimeMillis()
                                     withContext(Dispatchers.Main) {
-                                        _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, selectedServer = option) }
+                                        _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, onlyCloudStreamsFound = false, selectedServer = option) }
                                         playStreamSource(option.streamSource, collectedSubtitles, seekToPosition = resumePosition)
                                     }
                                 } else if (!hasStartedPlayback) {
@@ -603,50 +746,48 @@ internal fun PlayerViewModel.loadStreamImpl(
                                         fastStartJob = viewModelScope.launch {
                                             delay(readinessWindowMs)
                                             if (isActive && !hasStartedPlayback) {
-                                                hasStartedPlayback = true
-                                                playbackStartTimestampMs = System.currentTimeMillis()
-                                                withContext(Dispatchers.Main) {
-                                                    val candidates = _uiState.value.availableServers.filter {
-                                                        it.id !in failedServerIds && it.healthCategory != ServerHealthCategory.UNWATCHABLE
+                                                val bestServer = pickBestAutoPlayCandidateImpl(_uiState.value.availableServers, hasDebrid, prefHeight)
+                                                if (bestServer != null) {
+                                                    hasStartedPlayback = true
+                                                    playbackStartTimestampMs = System.currentTimeMillis()
+                                                    withContext(Dispatchers.Main) {
+                                                        _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, onlyCloudStreamsFound = false, selectedServer = bestServer) }
+                                                        playStreamSource(bestServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
                                                     }
-                                                    val bestServer = candidates.maxByOrNull {
-                                                        scoreServerForInitialAutoPlay(it, hasDebrid, prefHeight)
-                                                    } ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds } ?: option
-
-                                                    _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, selectedServer = bestServer) }
-                                                    playStreamSource(bestServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
                                                 }
                                             }
                                         }
                                     }
                                 } else {
                                     // Recovery from failed server
-                                    val candidates = _uiState.value.availableServers.filter {
-                                        it.id !in failedServerIds && it.healthCategory != ServerHealthCategory.UNWATCHABLE
-                                    }
-                                    val bestServer = candidates.maxByOrNull {
-                                        scoreServerForInitialAutoPlay(it, hasDebrid, prefHeight)
-                                    } ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds } ?: option
-                                    playbackStartTimestampMs = System.currentTimeMillis()
-                                    withContext(Dispatchers.Main) {
-                                        _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, selectedServer = bestServer) }
-                                        playStreamSource(bestServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
+                                    val bestServer = pickBestAutoPlayCandidateImpl(_uiState.value.availableServers, hasDebrid, prefHeight)
+                                    if (bestServer != null) {
+                                        playbackStartTimestampMs = System.currentTimeMillis()
+                                        withContext(Dispatchers.Main) {
+                                            _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, onlyCloudStreamsFound = false, selectedServer = bestServer) }
+                                            playStreamSource(bestServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
+                                        }
                                     }
                                 }
-                            } else if (hasStartedPlayback && !userExplicitServerSelection && !autoUpgradedOnce && curSelected != null) {
+                            } else if (hasStartedPlayback && !userExplicitServerSelection && !autoUpgradedOnce && curSelected != null && !option.isCloudStream) {
                                 val withinUpgradeWindow = !videoFrameRendered || (System.currentTimeMillis() - playbackStartTimestampMs <= 8_000L)
                                 if (withinUpgradeWindow && option.id !in failedServerIds && option.healthCategory != ServerHealthCategory.UNWATCHABLE) {
-                                    val prefQualityStr = userDefaultQuality
                                     val prefHeight = sortPrefHeight
                                     val curHeight = parseResolutionHeight(curSelected.resolutionLabel.ifBlank { curSelected.streamSource.quality })
                                     val newHeight = parseResolutionHeight(option.resolutionLabel.ifBlank { option.streamSource.quality })
                                     val curMatchesPref = if (prefHeight >= 2160) curHeight >= 2160 else curHeight == prefHeight
                                     val newMatchesPref = if (prefHeight >= 2160) newHeight >= 2160 else newHeight == prefHeight
+                                    val curAudioTier = SmartStreamSelection.resolveAudioMatchTier(curSelected.audioLanguages, curSelected.isMultiAudio, userPreferredAudioLanguage)
+                                    val newAudioTier = SmartStreamSelection.resolveAudioMatchTier(option.audioLanguages, option.isMultiAudio, userPreferredAudioLanguage)
+                                    val audioImproved = userPreferredAudioLanguage?.takeIf { it.isNotBlank() && it != "auto" } != null &&
+                                        curAudioTier in setOf(AudioMatchTier.UNKNOWN, AudioMatchTier.MISMATCH) &&
+                                        newAudioTier in setOf(AudioMatchTier.EXACT, AudioMatchTier.MULTI_EXPLICIT)
                                     val curScore = scoreServerForInitialAutoPlay(curSelected, hasDebrid, prefHeight)
                                     val newScore = scoreServerForInitialAutoPlay(option, hasDebrid, prefHeight)
-                                    // Upgrade if current stream did NOT match user's preferred quality (or had weaker match confidence)
-                                    // and the newly arrived stream matches preferred quality with a significantly better score (+45).
-                                    val shouldUpgrade = (!curMatchesPref && newMatchesPref && newScore >= curScore + 45.0 && option.streamSource.matchScore >= 0.75) ||
+                                    // Upgrade if current stream did NOT match user's preferred quality/audio (or had weaker match confidence)
+                                    // and the newly arrived stream matches preferred quality/audio with a significantly better score (+45).
+                                    val shouldUpgrade = (audioImproved && newScore >= curScore + 45.0 && option.streamSource.matchScore >= 0.70) ||
+                                            (!curMatchesPref && newMatchesPref && newScore >= curScore + 45.0 && option.streamSource.matchScore >= 0.75) ||
                                             (curSelected.streamSource.matchScore < 0.80 && option.streamSource.matchScore >= 0.80 && newScore >= curScore + 60.0)
                                     if (shouldUpgrade) {
                                         autoUpgradedOnce = true
@@ -687,8 +828,8 @@ internal fun PlayerViewModel.loadStreamImpl(
                                     url = emission.track.url,
                                     headers = emission.track.headers
                                 )
-                                val isEng = emission.track.language.contains("eng", ignoreCase = true)
-                                val shouldAutoSelect = _uiState.value.selectedSubtitle.id == "off" && (isEng || collectedSubtitles.size == 1)
+                                val shouldAutoSelect = _uiState.value.selectedSubtitle.id == "off" &&
+                                    shouldAutoSelectSubtitle(emission.track.language)
                                 _uiState.update { state ->
                                     state.copy(
                                         availableSubtitles = (state.availableSubtitles + opt).distinctBy { it.url ?: it.id },
@@ -713,7 +854,8 @@ internal fun PlayerViewModel.loadStreamImpl(
                     val backupEp = loadedEpisodes.firstOrNull { it.seasonNumber == curSeason && it.episodeNumber == curEpisode }
                         ?: run {
                             try {
-                                val detail = repository.getDetails(mediaId, type, provider)
+                                val detail = repository.getDetails(mediaId, type, provider, preferredSeason = curSeason)
+                                currentLoadedDetail = detail
                                 loadedEpisodes = detail.episodes
                                 detail.episodes.firstOrNull { it.seasonNumber == curSeason && it.episodeNumber == curEpisode }
                             } catch (_: Exception) { null }
@@ -752,9 +894,13 @@ internal fun PlayerViewModel.loadStreamImpl(
                                                 updatedList.find { it.id == state.selectedServer?.id }
                                                     ?: updatedList.find { PlayerStreamHelpers.computeTransportKey(it.streamSource) == state.selectedServer?.let { s -> PlayerStreamHelpers.computeTransportKey(s.streamSource) } }
                                                     ?: state.selectedServer
-                                                    ?: option
+                                                    ?: option.takeUnless { it.isCloudStream }
                                             }
-                                            state.copy(availableServers = updatedList, selectedServer = updatedSelected)
+                                            state.copy(
+                                                availableServers = updatedList,
+                                                selectedServer = updatedSelected,
+                                                onlyCloudStreamsFound = if (!option.isCloudStream) false else state.onlyCloudStreamsFound
+                                            )
                                         }
                                         val probeLimit = if (_uiState.value.isPrePlaySourceSelectionActive) 12 else 8
                                         val topProbeTargets = _uiState.value.availableServers.take(probeLimit)
@@ -770,16 +916,19 @@ internal fun PlayerViewModel.loadStreamImpl(
                                         }
                                         val curSelected = _uiState.value.selectedServer
                                         val needsStart = !userExplicitServerSelection && (!hasStartedPlayback || _uiState.value.errorMessage != null || _uiState.value.userError != null || (curSelected != null && curSelected.id in failedServerIds))
-                                        if (needsStart) {
-                                            hasStartedPlayback = true
-                                            withContext(Dispatchers.Main) {
-                                                val targetServer = _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds } ?: option
-                                                _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, selectedServer = targetServer) }
-                                                playStreamSource(targetServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
-                                            }
-                                            if (isExternalSubtitlesEnabled && collectedSubtitles.isEmpty()) {
-                                                launch(Dispatchers.IO) {
-                                                    autoFetchExternalSubtitlesIfNeeded(title ?: mediaId, season, episode)
+                                        if (needsStart && !option.isCloudStream) {
+                                            val prefHeight = qualityPreferenceHeight(preferencesRepository.defaultQuality.firstOrNull() ?: "Auto")
+                                            val targetServer = pickBestAutoPlayCandidateImpl(_uiState.value.availableServers, hasDebrid, prefHeight)
+                                            if (targetServer != null) {
+                                                hasStartedPlayback = true
+                                                withContext(Dispatchers.Main) {
+                                                    _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, onlyCloudStreamsFound = false, selectedServer = targetServer) }
+                                                    playStreamSource(targetServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
+                                                }
+                                                if (isExternalSubtitlesEnabled && collectedSubtitles.isEmpty()) {
+                                                    launch(Dispatchers.IO) {
+                                                        autoFetchExternalSubtitlesIfNeeded(title ?: mediaId, season, episode)
+                                                    }
                                                 }
                                             }
                                         }
@@ -809,8 +958,8 @@ internal fun PlayerViewModel.loadStreamImpl(
                                                 url = emission.track.url,
                                                 headers = emission.track.headers
                                             )
-                                            val isEng = emission.track.language.contains("eng", ignoreCase = true)
-                                            val shouldAutoSelect = _uiState.value.selectedSubtitle.id == "off" && (isEng || collectedSubtitles.size == 1)
+                                            val shouldAutoSelect = _uiState.value.selectedSubtitle.id == "off" &&
+                                                shouldAutoSelectSubtitle(emission.track.language)
                                             _uiState.update { state ->
                                                 state.copy(
                                                     availableSubtitles = (state.availableSubtitles + opt).distinctBy { it.url ?: it.id },
@@ -854,17 +1003,24 @@ internal fun PlayerViewModel.loadStreamImpl(
                 if (!hasStartedPlayback && _uiState.value.availableServers.isNotEmpty()) {
                     val prefQualityStr = preferencesRepository.defaultQuality.firstOrNull() ?: "Auto"
                     val prefHeight = qualityPreferenceHeight(prefQualityStr)
-                    val candidates = _uiState.value.availableServers.filter {
-                        it.id !in failedServerIds && it.healthCategory != ServerHealthCategory.UNWATCHABLE
-                    }
-                    val bestServer = candidates.maxByOrNull {
-                        scoreServerForInitialAutoPlay(it, hasDebrid, prefHeight)
-                    } ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds }
+                    val bestServer = pickBestAutoPlayCandidateImpl(_uiState.value.availableServers, hasDebrid, prefHeight)
                     if (bestServer != null) {
                         hasStartedPlayback = true
                         withContext(Dispatchers.Main) {
-                            _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, selectedServer = bestServer) }
+                            _uiState.update { it.copy(isLoading = false, userError = null, errorMessage = null, onlyCloudStreamsFound = false, selectedServer = bestServer) }
                             playStreamSource(bestServer.streamSource, collectedSubtitles, seekToPosition = resumePosition)
+                        }
+                    } else if (_uiState.value.availableServers.all { it.isCloudStream }) {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                isBuffering = false,
+                                onlyCloudStreamsFound = true,
+                                controlsVisible = true,
+                                activeSidePanel = PlayerSidePanelType.SOURCES,
+                                userError = null,
+                                errorMessage = null
+                            )
                         }
                     }
                 }
@@ -952,24 +1108,34 @@ internal fun PlayerViewModel.buildMediaSource(
 
     val subtitleConfigs = PlayerExoConfigHelper.buildSubtitleConfigurations(subtitles)
 
+    val sniffedLocalBinaryMime = if (isLocalFile &&
+        !cleanUrlPath.endsWith(".m3u8", ignoreCase = true) &&
+        !cleanUrlPath.endsWith(".m3u", ignoreCase = true)
+    ) {
+        PlayerExoConfigHelper.detectLocalMediaMimeType(cleanStreamUrl)
+    } else null
+
     val isLive = source.isLive || currentType == MediaType.LIVE_TV || isCurrentLiveStream
-    val isHlsDetected = source.isM3u8 || PlayerStreamHelpers.looksLikeHlsUrl(cleanStreamUrl, requestHeaders, source.responseHeaders) ||
+    val isHlsDetected = sniffedLocalBinaryMime == null && (
+        source.isM3u8 || PlayerStreamHelpers.looksLikeHlsUrl(cleanStreamUrl, requestHeaders, source.responseHeaders) ||
             (isLive && !cleanUrlPath.lowercase().endsWith(".mpd") && !cleanUrlPath.lowercase().endsWith(".ts"))
+        )
 
     val mediaItem = MediaItem.Builder()
         .setUri(playUri)
         .apply {
-            if (isLocalFile) {
-                PlayerExoConfigHelper.detectLocalMediaMimeType(cleanStreamUrl)?.let { setMimeType(it) }
-            }
-            val contentType = (source.responseHeaders["Content-Type"]
-                ?: requestHeaders.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value)?.lowercase()
-            when {
-                isHlsDetected -> {
-                    setMimeType(MimeTypes.APPLICATION_M3U8)
-                }
-                source.container == com.euthopiar.core.model.StreamContainer.DASH || PlayerStreamHelpers.isDashStream(cleanStreamUrl, source.container) || contentType?.contains("dash") == true || contentType?.contains("mpd") == true -> {
-                    setMimeType(MimeTypes.APPLICATION_MPD)
+            if (sniffedLocalBinaryMime != null) {
+                setMimeType(sniffedLocalBinaryMime)
+            } else {
+                val contentType = (source.responseHeaders["Content-Type"]
+                    ?: requestHeaders.entries.firstOrNull { it.key.equals("Content-Type", ignoreCase = true) }?.value)?.lowercase()
+                when {
+                    isHlsDetected -> {
+                        setMimeType(MimeTypes.APPLICATION_M3U8)
+                    }
+                    source.container == com.euthopiar.core.model.StreamContainer.DASH || PlayerStreamHelpers.isDashStream(cleanStreamUrl, source.container) || contentType?.contains("dash") == true || contentType?.contains("mpd") == true -> {
+                        setMimeType(MimeTypes.APPLICATION_MPD)
+                    }
                 }
             }
         }
@@ -985,8 +1151,8 @@ internal fun PlayerViewModel.buildMediaSource(
 
     // 2. Format Sniffing & MediaSource Dispatch
     return when {
-        // HLS (Adaptive Master Playlists & Media Playlists)
-        source.container == com.euthopiar.core.model.StreamContainer.HLS || isHlsDetected || mediaItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8 -> {
+        // HLS (Adaptive Master Playlists & Media Playlists) — never override verified local binary containers
+        sniffedLocalBinaryMime == null && (source.container == com.euthopiar.core.model.StreamContainer.HLS || isHlsDetected || mediaItem.localConfiguration?.mimeType == MimeTypes.APPLICATION_M3U8) -> {
             val loadErrorPolicy = object : androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy() {
                 override fun getRetryDelayMsFor(loadErrorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
                     return if (loadErrorInfo.errorCount <= 3) 300L else androidx.media3.common.C.TIME_UNSET
@@ -1036,39 +1202,21 @@ internal fun PlayerViewModel.buildMediaSource(
                     source.url
                 }
                 val localFile = java.io.File(filePath)
-                val knownDurationUs = if (_uiState.value.durationMs > 0L) {
-                    _uiState.value.durationMs * 1000L
-                } else {
-                    try {
-                        val retriever = MediaMetadataRetriever()
-                        retriever.setDataSource(localFile.absolutePath)
-                        val durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                        val parsedMs = durStr?.toLongOrNull() ?: 0L
-                        retriever.release()
-                        if (parsedMs > 0L) {
-                            _uiState.update { it.copy(durationMs = parsedMs) }
-                            parsedMs * 1000L
-                        } else 0L
-                    } catch (_: Exception) {
-                        0L
-                    }
-                }
-                val container = sniffContainer(localFile)
-                when (container) {
+                val knownDurationUs = (_uiState.value.durationMs.takeIf { it > 0L } ?: 0L) * 1000L
+                when (sniffContainer(localFile)) {
                     ContainerType.TS -> {
-                        val tsIndex = getOrBuildTsIndex(localFile, knownDurationUs)
                         ExtractorsFactory {
                             val list = mutableListOf<Extractor>()
-                            list.add(IndexedTsExtractor(tsIndex))
+                            list.add(IndexedTsExtractor { getOrBuildTsIndex(localFile, knownDurationUs) })
                             list.addAll(PlayerExoConfigHelper.createDefaultExtractorsFactory().createExtractors())
                             list.toTypedArray()
                         }
                     }
-                    ContainerType.FMP4 -> {
-                        SeekableExtractorsFactory(knownDurationUs, localFile)
+                    ContainerType.MKV -> {
+                        IndexedMkvExtractorsFactory(localFile, knownDurationUs)
                     }
-                    else -> {
-                        PlayerExoConfigHelper.createDefaultExtractorsFactory()
+                    ContainerType.FMP4, ContainerType.MP4, ContainerType.UNKNOWN -> {
+                        SeekableExtractorsFactory(knownDurationUs, localFile)
                     }
                 }
             } else if (isLoopback) {
@@ -1114,6 +1262,12 @@ internal fun PlayerViewModel.playStreamSource(
     sourcePrepJob = null
     fastStartJob?.cancel()
     fastStartJob = null
+    attemptedSoftwareFallbackForCurrentSource = false
+    attemptedFfmpegAudioFallbackForCurrentSource = false
+    awaitingReadySettle = false
+    readySettleElapsedMs = 0L
+    unseekableNoticeShown = false
+    shorterCutNoticeShown = false
     _uiState.update { it.copy(userError = null, errorMessage = null) }
 
     val activeScraper = com.euthopiar.core.js.JsPluginStorage.getInstanceOrNull()?.scrapersFlow?.value?.find {
@@ -1143,7 +1297,7 @@ internal fun PlayerViewModel.playStreamSource(
         val selServer = _uiState.value.selectedServer
         val cachedLatency = probedLatencies[source.url]
         val isUnwatchable = selServer?.healthCategory == ServerHealthCategory.UNWATCHABLE ||
-                cachedLatency?.second == ServerHealthCategory.UNWATCHABLE
+                cachedLatency?.healthCategory == ServerHealthCategory.UNWATCHABLE
         if (isUnwatchable) {
             if (selServer != null) failedServerIds.add(selServer.id)
             triggerFailover("Source unreachable")
@@ -1575,6 +1729,9 @@ internal fun PlayerViewModel.playStreamSourceInternal(
     isOffline: Boolean = false
 ) {
     val player = exoPlayer ?: return
+    activePlaybackSource = source
+    activePlaybackSubtitles = subtitles
+    activePlaybackIsOffline = isOffline
     videoFrameRendered = false
     player.stop()
     continuousPlayTimeMs = 0L
@@ -1631,7 +1788,7 @@ internal fun PlayerViewModel.playStreamSourceInternal(
             headers = sub.headers
         )
         subtitleOptions.add(opt)
-        if (defaultSubtitle == null && (sub.language.contains("eng", ignoreCase = true) || idx == 0)) {
+        if (defaultSubtitle == null && shouldAutoSelectSubtitle(sub.language)) {
             defaultSubtitle = opt
         }
     }
@@ -1652,7 +1809,6 @@ internal fun PlayerViewModel.playStreamSourceInternal(
         _currentSubtitleText.value = null
     }
 
-    val activeServer = _uiState.value.selectedServer
     _uiState.update {
         it.copy(
             availableSubtitles = subtitleOptions,
@@ -1677,9 +1833,10 @@ internal fun PlayerViewModel.playStreamSourceInternal(
     }
     player.trackSelectionParameters = trackParamsBuilder.build()
 
+    val isLocalSource = source.url.startsWith("file://") || source.url.startsWith("/")
     val isLoopback = source.url.contains("://127.0.0.1") || source.url.contains("://localhost") || source.url.contains("://[::1]")
-    val isSeekLive = source.isLive || currentType == MediaType.LIVE_TV || isCurrentLiveStream
-    val isSequential = !isSeekLive && com.euthopiar.ui.player.sequential.SequentialStreamManager.isSequentialStream(source.url, source.container, source.responseHeaders, isLive = isSeekLive)
+    val isSeekLive = !isOffline && (source.isLive || currentType == MediaType.LIVE_TV || isCurrentLiveStream)
+    val isSequential = !isOffline && !isLocalSource && !isSeekLive && com.euthopiar.ui.player.sequential.SequentialStreamManager.isSequentialStream(source.url, source.container, source.responseHeaders, isLive = isSeekLive)
     val isTorrentOrP2p = source.container == com.euthopiar.core.model.StreamContainer.P2P ||
             source.infoHash != null || source.url.contains("://127.0.0.1:6881") || source.url.contains("info_hash=")
     val isAddonRequiringDeferredSeek = (!source.addonId.isNullOrBlank() || !source.addonName.isNullOrBlank()) &&
@@ -1689,6 +1846,7 @@ internal fun PlayerViewModel.playStreamSourceInternal(
     if (seekToPosition != null && seekToPosition > 0L && !isCurrentLiveStream) {
         if (needsDeferredSeek) {
             pendingDeferredSeekMs = seekToPosition
+            _tvTimeline.update { it.copy(currentPositionMs = seekToPosition) }
             _uiState.update { it.copy(currentPositionMs = seekToPosition) }
             player.setMediaSource(mediaSource, /* resetPosition = */ true)
         } else {

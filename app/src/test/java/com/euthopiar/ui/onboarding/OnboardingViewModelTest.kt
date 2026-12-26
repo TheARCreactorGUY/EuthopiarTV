@@ -39,10 +39,13 @@ class OnboardingViewModelTest {
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         application = ApplicationProvider.getApplicationContext()
+        com.euthopiar.core.util.TmdbBridge.clearCachesForTesting()
+        com.euthopiar.core.util.TmdbBridge.configureStaticCatalog("")
     }
 
     @After
     fun tearDown() {
+        com.euthopiar.core.util.TmdbBridge.clearCachesForTesting()
         Dispatchers.resetMain()
     }
 

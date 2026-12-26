@@ -132,8 +132,8 @@ dependencies {
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
 
-    // DataStore Preferences
-    implementation("androidx.datastore:datastore-preferences:1.1.1")
+    // DataStore Preferences (1.1.7 fixes 1.1.1 OkioStorage ENOENT crash, switches back to FileStorage & includes ProGuard rules)
+    implementation("androidx.datastore:datastore-preferences:1.1.7")
 
     // Palette
     implementation("androidx.palette:palette-ktx:1.0.0")
@@ -145,6 +145,7 @@ dependencies {
     implementation(libs.androidx.credentials)
     implementation(libs.androidx.credentials.play.services.auth)
     implementation(libs.google.id)
+    implementation("com.google.android.gms:play-services-auth:20.7.0")
 
     // QR Code Generation
     implementation(libs.zxing.core)

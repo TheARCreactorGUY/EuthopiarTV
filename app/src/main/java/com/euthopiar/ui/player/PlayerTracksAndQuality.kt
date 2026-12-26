@@ -162,7 +162,7 @@ internal fun PlayerViewModel.extractExoPlayerTracks(tracks: Tracks) {
             if (currentlySelectedIndex != null && !group.isTrackSupported(currentlySelectedIndex) && firstPlayableIndex != null) {
                 val targetOpt = detectedAudio.firstOrNull { it.trackIndex == firstPlayableIndex && it.groupIndex == groupIndex }
                 if (targetOpt != null) {
-                    selectAudioTrack(targetOpt)
+                    selectAudioTrack(targetOpt, isUserExplicit = false)
                 }
             }
         } else if (group.type == C.TRACK_TYPE_TEXT) {
@@ -192,11 +192,11 @@ internal fun PlayerViewModel.extractExoPlayerTracks(tracks: Tracks) {
 
     if (detectedAudio.size > 1) {
         val prefLang = userPreferredAudioLanguage
-        val preferredTrack = if (prefLang != null) {
+        val preferredTrack = if (prefLang != null && prefLang != "auto") {
             detectedAudio.firstOrNull { opt ->
                 !opt.isAuto && (
-                    opt.language?.equals(prefLang, ignoreCase = true) == true ||
-                    opt.isoCode.equals(prefLang, ignoreCase = true)
+                    PlaybackLanguageOptions.matchesLanguage(opt.language, prefLang) ||
+                    PlaybackLanguageOptions.matchesLanguage(opt.isoCode, prefLang)
                 )
             }
         } else null
@@ -208,7 +208,7 @@ internal fun PlayerViewModel.extractExoPlayerTracks(tracks: Tracks) {
             detectedAudio.first()
         }
         if (preferredTrack != null && !effectiveSelected.isAuto) {
-            selectAudioTrack(effectiveSelected)
+            selectAudioTrack(effectiveSelected, isUserExplicit = false)
         }
         _uiState.update {
             it.copy(
@@ -282,13 +282,14 @@ internal fun PlayerViewModel.extractExoPlayerTracks(tracks: Tracks) {
                 }
                 val non4kFallback = _uiState.value.availableServers.firstOrNull {
                     it.id !in failedServerIds &&
+                            !it.isCloudStream &&
                             !it.resolutionLabel.contains("2160") &&
                             !it.resolutionLabel.contains("4k", ignoreCase = true)
                 }
-                val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds }
+                val fallback = non4kFallback ?: _uiState.value.availableServers.firstOrNull { it.id !in failedServerIds && !it.isCloudStream }
                 if (fallback != null) {
                     showToast("Switching to compatible video stream (${fallback.resolutionLabel})...")
-                    selectServer(fallback)
+                    selectServer(fallback, isUserExplicit = false)
                 }
             }
         }
@@ -322,53 +323,62 @@ internal fun PlayerViewModel.updateMediaFormatInfoImpl() {
 internal fun PlayerViewModel.probeServerLatency(option: ServerSourceOption) {
     val url = option.streamSource.url
     if (url.startsWith("file://") || url.startsWith("content://") || option.id == "offline_cache") {
-        updateServerLatency(option.id, 0L, ServerHealthCategory.EXCELLENT)
+        updateServerProbeResult(option.id, 0L, ServerHealthCategory.EXCELLENT, SeekabilityStatus.SEEKABLE)
         return
     }
 
+    val cachedFast = probedLatencies[url]
+    if (cachedFast != null) {
+        updateServerProbeResult(option.id, cachedFast.latencyMs, cachedFast.healthCategory, cachedFast.seekability)
+        return
+    }
+    if (!inFlightLatencyUrls.add(url)) return
+
     viewModelScope.launch(Dispatchers.IO) {
-        val cached = probedLatencies[url]
-        if (cached != null) {
-            withContext(Dispatchers.Main.immediate) {
-                updateServerLatency(option.id, cached.first, cached.second)
-            }
-            return@launch
-        }
-
-        probeSemaphore.withPermit {
-            val cachedAgain = probedLatencies[url]
-            if (cachedAgain != null) {
-                withContext(Dispatchers.Main.immediate) {
-                    updateServerLatency(option.id, cachedAgain.first, cachedAgain.second)
+        try {
+            probeSemaphore.withPermit {
+                val cachedAgain = probedLatencies[url]
+                if (cachedAgain != null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        updateServerProbeResult(option.id, cachedAgain.latencyMs, cachedAgain.healthCategory, cachedAgain.seekability)
+                    }
+                    return@withPermit
                 }
-                return@withPermit
-            }
 
-            val result = PlayerStreamHelpers.measureUrlLatency(
-                streamingHttpClient = streamingHttpClient,
-                url = url,
-                headers = option.streamSource.headers,
-                seeders = option.seeders ?: option.streamSource.seeders,
-                isTorrent = option.isTorrent,
-                infoHash = option.streamSource.infoHash,
-                isLive = isCurrentLiveStream || currentType == MediaType.LIVE_TV
-            )
-            probedLatencies[url] = result
-            withContext(Dispatchers.Main.immediate) {
-                updateServerLatency(option.id, result.first, result.second)
+                val result = PlayerStreamHelpers.measureUrlLatency(
+                    streamingHttpClient = streamingHttpClient,
+                    url = url,
+                    headers = option.streamSource.headers,
+                    seeders = option.seeders ?: option.streamSource.seeders,
+                    isTorrent = option.isTorrent,
+                    infoHash = option.streamSource.infoHash,
+                    container = option.streamSource.container,
+                    isLive = option.streamSource.isLive || isCurrentLiveStream || currentType == MediaType.LIVE_TV
+                )
+                probedLatencies[url] = result
+                withContext(Dispatchers.Main.immediate) {
+                    updateServerProbeResult(option.id, result.latencyMs, result.healthCategory, result.seekability)
+                }
             }
+        } finally {
+            inFlightLatencyUrls.remove(url)
         }
     }
 }
 
 internal fun PlayerViewModel.probeAllPendingServersImpl() {
     val servers = _uiState.value.availableServers
-    servers.forEach { option ->
-        val url = option.streamSource.url
-        if (!url.startsWith("file://") && !url.startsWith("content://") && option.id != "offline_cache" && probedLatencies[url] == null) {
-            probeServerLatency(option)
+    servers.asSequence()
+        .filter { option ->
+            val url = option.streamSource.url
+            !url.startsWith("file://") &&
+                !url.startsWith("content://") &&
+                option.id != "offline_cache" &&
+                probedLatencies[url] == null &&
+                url !in inFlightLatencyUrls
         }
-    }
+        .take(24)
+        .forEach { probeServerLatency(it) }
 }
 
 internal fun PlayerViewModel.observeP2pEngineState() {
@@ -424,14 +434,45 @@ internal fun PlayerViewModel.observeP2pEngineState() {
     }
 }
 
-internal fun PlayerViewModel.updateServerLatency(optionId: String, latencyMs: Long, category: ServerHealthCategory) {
+internal fun PlayerViewModel.updateServerLatency(
+    optionId: String,
+    latencyMs: Long,
+    category: ServerHealthCategory
+) = updateServerProbeResult(optionId, latencyMs, category, SeekabilityStatus.UNKNOWN)
+
+internal fun PlayerViewModel.updateServerProbeResult(
+    optionId: String,
+    latencyMs: Long,
+    category: ServerHealthCategory,
+    seekability: SeekabilityStatus
+) {
     _uiState.update { state ->
+        var cloudChanged = false
         val updatedServers = state.availableServers.map { s ->
-            if (s.id == optionId) s.copy(latencyMs = latencyMs, healthCategory = category) else s
+            if (s.id == optionId) {
+                val updatedCloud = when {
+                    s.isTorrent || s.streamSource.isLive -> false
+                    seekability == SeekabilityStatus.NON_SEEKABLE_CLOUD -> true
+                    seekability == SeekabilityStatus.SEEKABLE -> false
+                    else -> s.isCloudStream
+                }
+                if (updatedCloud != s.isCloudStream) cloudChanged = true
+                s.copy(
+                    latencyMs = latencyMs,
+                    healthCategory = category,
+                    isCloudStream = updatedCloud
+                )
+            } else s
+        }
+        val orderedServers = if (cloudChanged) {
+            updatedServers.sortedBy { if (it.isCloudStream) 1 else 0 }
+        } else {
+            updatedServers
         }
         val isSelectedMatch = state.selectedServer?.id == optionId
         val updatedSelected = if (isSelectedMatch) {
-            state.selectedServer?.copy(latencyMs = latencyMs, healthCategory = category)
+            orderedServers.firstOrNull { it.id == optionId }
+                ?: state.selectedServer?.copy(latencyMs = latencyMs, healthCategory = category)
         } else state.selectedServer
 
         val updatedQualities = if (isSelectedMatch) {
@@ -444,11 +485,13 @@ internal fun PlayerViewModel.updateServerLatency(optionId: String, latencyMs: Lo
             state.selectedQuality.copy(latencyMs = latencyMs, healthCategory = category)
         } else state.selectedQuality
 
+        val onlyCloud = orderedServers.isNotEmpty() && orderedServers.none { !it.isCloudStream }
         state.copy(
-            availableServers = updatedServers,
+            availableServers = orderedServers,
             selectedServer = updatedSelected,
             availableQualities = updatedQualities,
-            selectedQuality = updatedSelectedQuality
+            selectedQuality = updatedSelectedQuality,
+            onlyCloudStreamsFound = if (orderedServers.any { !it.isCloudStream }) false else (state.onlyCloudStreamsFound || onlyCloud)
         )
     }
     rebuildUnifiedQualityOptions()
@@ -461,10 +504,37 @@ internal fun PlayerViewModel.updateServerLatency(optionId: String, latencyMs: Lo
     }
 }
 
-internal fun PlayerViewModel.isPrimeCandidateImpl(option: ServerSourceOption, hasDebrid: Boolean, prefHeight: Int): Boolean {
+internal fun PlayerViewModel.pickBestAutoPlayCandidateImpl(
+    servers: List<ServerSourceOption>,
+    hasDebrid: Boolean,
+    prefHeight: Int
+): ServerSourceOption? {
+    val eligible = servers.filter { !it.isCloudStream && it.id !in failedServerIds }
+    if (eligible.isEmpty()) return null
+    val healthy = eligible.filter { it.healthCategory != ServerHealthCategory.UNWATCHABLE }
+    val pool = healthy.ifEmpty { eligible }
+    return pool.maxByOrNull { scoreServerForInitialAutoPlay(it, hasDebrid, prefHeight) }
+}
+
+internal fun PlayerViewModel.isPrimeCandidateImpl(
+    option: ServerSourceOption,
+    hasDebrid: Boolean,
+    prefHeight: Int,
+    preferredAudioLanguage: String? = userPreferredAudioLanguage
+): Boolean {
+    if (option.isCloudStream) return false
     val src = option.streamSource
     if (!src.isOfficialProvider && src.matchScore < 0.80) return false
     if (src.matchScore < 0.75) return false
+    val prefAudio = preferredAudioLanguage?.trim()?.lowercase()
+    if (!prefAudio.isNullOrBlank() && prefAudio != "auto" && prefAudio != "off") {
+        val tier = SmartStreamSelection.resolveAudioMatchTier(
+            audioLanguages = option.audioLanguages,
+            isMultiAudio = option.isMultiAudio,
+            preferredAudioCode = prefAudio
+        )
+        if (tier != AudioMatchTier.EXACT && tier != AudioMatchTier.MULTI_EXPLICIT) return false
+    }
     val url = src.url.lowercase()
     val isTorrent = src.infoHash != null || url.startsWith("magnet:") || url.startsWith("torrent:") || url.startsWith("torrent://") || com.euthopiar.core.p2p.extractP2pStreamRequest(src.url, src.infoHash) != null
     if (isTorrent && !hasDebrid) {
@@ -485,7 +555,7 @@ internal fun PlayerViewModel.isPrimeCandidateImpl(option: ServerSourceOption, ha
         if (sizeGb > 20.0 || sizeGb == 0.0) return false
     }
     val probed = probedLatencies[src.url]
-    if (probed != null && probed.second == ServerHealthCategory.UNWATCHABLE) return false
+    if (probed != null && probed.healthCategory == ServerHealthCategory.UNWATCHABLE) return false
     return true
 }
 
@@ -698,6 +768,7 @@ internal fun PlayerViewModel.rebuildUnifiedQualityOptionsImpl(
 }
 
 internal fun PlayerViewModel.selectServerImpl(serverOption: ServerSourceOption, isUserExplicit: Boolean) {
+    if (serverOption.isCloudStream && !isUserExplicit) return
     sourcePrepJob?.cancel()
     sourcePrepJob = null
     fastStartJob?.cancel()
@@ -707,11 +778,37 @@ internal fun PlayerViewModel.selectServerImpl(serverOption: ServerSourceOption, 
     userExplicitServerSelection = isUserExplicit
     if (isUserExplicit) {
         hasStartedPlayback = true
+        _uiState.update { it.copy(onlyCloudStreamsFound = false) }
     }
     failedServerIds.remove(serverOption.id)
     failedAudioTrackIds.clear()
 
-    val currentPos = (pendingDeferredSeekMs ?: exoPlayer?.currentPosition?.takeIf { it > 0L } ?: _uiState.value.currentPositionMs).coerceAtLeast(0L)
+    if (isUserExplicit && serverOption.resolutionLabel.isNotBlank() && !serverOption.resolutionLabel.contains("Auto", ignoreCase = true)) {
+        val estimated = com.euthopiar.core.network.BandwidthEstimator.Default.getEstimatedBandwidthBps(getApplication())
+        val conflict = com.euthopiar.core.network.BandwidthEstimator.Default.checkQualityConflict(serverOption.resolutionLabel, estimated)
+        if (conflict != null) {
+            pendingServerOption = serverOption
+            _uiState.update { it.copy(qualityConflictNotice = conflict) }
+            return
+        }
+    }
+
+    val previousServerId = _uiState.value.selectedServer?.id
+    val currentPos = resolveResumePositionForSwitch()
+    if (previousServerId != null && resumeGuard.phase == ResumeGuardPhase.LANDED && currentPos > 0L) {
+        sessionServerPositions[previousServerId] = currentPos
+    }
+    val targetPosForNewServer = if (resumeGuard.phase == ResumeGuardPhase.LANDED) {
+        currentPos
+    } else {
+        resumeGuard.canonicalProgressMs.coerceAtLeast(currentPos)
+    }
+    resumeGuard.prepareSourceSwitch(targetPosForNewServer.takeIf { it > 5_000L })
+    unseekableNoticeShown = false
+    shorterCutNoticeShown = false
+    readySettleElapsedMs = 0L
+    awaitingReadySettle = false
+    lastTickerWallMs = 0L
 
     // 1. Immediately stop playback & clear media items to prevent old audio/video bleed
     exoPlayer?.stop()
@@ -729,16 +826,6 @@ internal fun PlayerViewModel.selectServerImpl(serverOption: ServerSourceOption, 
     p2pStateJob?.cancel()
     p2pStateJob = null
     com.euthopiar.ui.player.sequential.SequentialStreamManager.releaseActiveSession()
-
-    if (isUserExplicit && serverOption.resolutionLabel.isNotBlank() && !serverOption.resolutionLabel.contains("Auto", ignoreCase = true)) {
-        val estimated = com.euthopiar.core.network.BandwidthEstimator.Default.getEstimatedBandwidthBps(getApplication())
-        val conflict = com.euthopiar.core.network.BandwidthEstimator.Default.checkQualityConflict(serverOption.resolutionLabel, estimated)
-        if (conflict != null) {
-            pendingServerOption = serverOption
-            _uiState.update { it.copy(qualityConflictNotice = conflict) }
-            return
-        }
-    }
 
     val nonAdaptiveHeight = if (serverOption.streamSource.isAdaptive == false) {
         parseResolutionHeight(serverOption.resolutionLabel.ifBlank { serverOption.streamSource.quality }).takeIf { it > 0 }
@@ -768,7 +855,7 @@ internal fun PlayerViewModel.selectServerImpl(serverOption: ServerSourceOption, 
     playStreamSource(
         source = serverOption.streamSource,
         subtitles = streamResult?.subtitles ?: emptyList(),
-        seekToPosition = currentPos
+        seekToPosition = targetPosForNewServer.takeIf { it > 0L }
     )
     updateMediaFormatInfo()
     if (!isUserExplicit) {
@@ -786,30 +873,16 @@ internal fun PlayerViewModel.selectServerImpl(serverOption: ServerSourceOption, 
 }
 
 internal fun PlayerViewModel.isCloudStreamSourceImpl(option: ServerSourceOption): Boolean {
-    val url = option.streamSource.url.trim()
-    val urlLower = url.lowercase(java.util.Locale.US)
-    if (com.euthopiar.ui.player.sequential.SequentialStreamManager.isKnownSequentialCloudHost(url)) return true
-    if (com.euthopiar.ui.player.sequential.SequentialStreamManager.isSequentialStream(
-            url = url,
-            container = option.streamSource.container,
-            responseHeaders = option.streamSource.responseHeaders,
-            isLive = option.streamSource.isLive
-        )
-    ) return true
-    val cloudHostTokens = listOf(
-        "hubcloud", "vcloud", "fastcloud", "driveseed", "gdflix", "gdtot",
-        "filepress", "pixeldrain", "gofile", "r2.dev", "cloudflarestorage",
-        "drive.google", "googleusercontent", "workers.dev", "video-seed",
-        "cdn.video-gen", "gpdl.", "fast-dl"
+    if (option.isCloudStream) return true
+    if (option.isTorrent || option.streamSource.isLive) return false
+    return SmartStreamSelection.isCloudDownloadStream(
+        url = option.streamSource.url,
+        container = option.streamSource.container,
+        responseHeaders = option.streamSource.responseHeaders,
+        isLive = option.streamSource.isLive,
+        isSequentialFlag = option.streamSource.isSequential,
+        sourceLabel = "${option.serverName} ${option.streamSource.serverName} ${option.label}"
     )
-    if (cloudHostTokens.any { urlLower.contains(it) }) return true
-    val labelLower = "${option.serverName} ${option.streamSource.serverName} ${option.label}".lowercase(java.util.Locale.US)
-    val cloudLabelTokens = listOf(
-        "cloud stream", "fast cloud", "hubcloud", "gdflix", "gofile",
-        "pixeldrain", "driveseed", "filepress"
-    )
-    return cloudLabelTokens.any { labelLower.contains(it) } ||
-        Regex("""\bfsl\b""", RegexOption.IGNORE_CASE).containsMatchIn(labelLower)
 }
 
 internal fun PlayerViewModel.isTorrentStreamSourceImpl(option: ServerSourceOption): Boolean {
@@ -951,10 +1024,11 @@ internal fun PlayerViewModel.confirmPrePlayServerSelectionImpl(server: ServerSou
 
     val state = _uiState.value
     val player = exoPlayer
+    val livePosMs = _tvTimeline.value.currentPositionMs.takeIf { it > 0L } ?: state.currentPositionMs
     val samePlayingServer = state.selectedServer?.id == server.id &&
         player != null &&
         player.playbackState == Player.STATE_READY &&
-        state.currentPositionMs > 0L
+        livePosMs > 0L
 
     if (samePlayingServer) {
         _uiState.update {
@@ -970,10 +1044,28 @@ internal fun PlayerViewModel.confirmPrePlayServerSelectionImpl(server: ServerSou
         return
     }
 
-    val resumePos = (pendingDeferredSeekMs
-        ?: player?.currentPosition?.takeIf { it > 0L }
-        ?: state.currentPositionMs.takeIf { it > 0L }
-        ?: pendingInitialResumePosition)?.coerceAtLeast(0L)
+    val isInitialPrePlayStart = state.selectedServer == null && livePosMs == 0L
+    val resumePos = if (isInitialPrePlayStart) {
+        (pendingInitialResumePosition ?: resumeGuard.coldResumeTargetMs)?.coerceAtLeast(0L)
+    } else {
+        val currentPos = resolveResumePositionForSwitch()
+        val prevId = state.selectedServer?.id
+        if (prevId != null && resumeGuard.phase == ResumeGuardPhase.LANDED && currentPos > 0L) {
+            sessionServerPositions[prevId] = currentPos
+        }
+        val targetPos = if (resumeGuard.phase == ResumeGuardPhase.LANDED) {
+            currentPos
+        } else {
+            resumeGuard.canonicalProgressMs.coerceAtLeast(currentPos)
+        }
+        resumeGuard.prepareSourceSwitch(targetPos.takeIf { it > 5_000L })
+        targetPos
+    }
+    unseekableNoticeShown = false
+    shorterCutNoticeShown = false
+    readySettleElapsedMs = 0L
+    awaitingReadySettle = false
+    lastTickerWallMs = 0L
 
     exoPlayer?.stop()
     exoPlayer?.clearMediaItems()
@@ -1012,12 +1104,13 @@ internal fun PlayerViewModel.confirmPrePlayServerSelectionImpl(server: ServerSou
             selectedServer = server,
             availableQualities = updatedQualities,
             selectedQuality = defaultAutoQuality,
+            onlyCloudStreamsFound = false,
             userError = null,
             errorMessage = null
         )
     }
     rebuildUnifiedQualityOptions()
-    val initialResumeForNotice = pendingInitialResumePosition?.takeIf { it > 5000L && state.currentPositionMs == 0L }
+    val initialResumeForNotice = pendingInitialResumePosition?.takeIf { it > 5000L && isInitialPrePlayStart }
     pendingInitialResumePosition = null
 
     playStreamSource(
@@ -1244,11 +1337,14 @@ internal fun PlayerViewModel.selectAudioLanguageImpl(isoCode: String) {
     showToast("Audio: $display")
 }
 
-internal fun PlayerViewModel.selectAudioTrackImpl(option: AudioTrackOption) {
+internal fun PlayerViewModel.selectAudioTrackImpl(option: AudioTrackOption, isUserExplicit: Boolean = true) {
     val prefLang = option.language?.takeIf { it.isNotBlank() && it != "und" }
         ?: option.isoCode.takeIf { it.isNotBlank() && it != "und" && it != "auto" }
-    if (prefLang != null) {
+    if (isUserExplicit && prefLang != null) {
+        hasManualAudioTrackSelection = true
         userPreferredAudioLanguage = prefLang
+    } else if (isUserExplicit && option.isAuto) {
+        hasManualAudioTrackSelection = false
     }
     _uiState.update { state ->
         state.copy(
@@ -1475,7 +1571,8 @@ internal fun PlayerViewModel.searchExternalSubtitlesImpl() {
                 episode = _uiState.value.episodeNumber,
                 imdbId = imdb,
                 videoSize = vSize,
-                filename = fname
+                filename = fname,
+                preferredLanguage = userPreferredSubtitleLanguage
             )
         } catch (_: Exception) {
             emptyList()
@@ -1519,7 +1616,8 @@ internal suspend fun PlayerViewModel.autoFetchExternalSubtitlesIfNeeded(title: S
             episode = episode,
             imdbId = imdb,
             videoSize = vSize,
-            filename = fname
+            filename = fname,
+            preferredLanguage = userPreferredSubtitleLanguage
         )
         if (foundSubs.isNotEmpty()) {
             val existingUrls = _uiState.value.availableSubtitles.mapNotNull { it.url }.toSet()
@@ -1534,8 +1632,8 @@ internal suspend fun PlayerViewModel.autoFetchExternalSubtitlesIfNeeded(title: S
             if (newOptions.isNotEmpty()) {
                 withContext(Dispatchers.Main) {
                     val shouldAutoSelect = _uiState.value.selectedSubtitle.id == "off"
-                    val autoSub = if (shouldAutoSelect) {
-                        newOptions.firstOrNull { it.language?.contains("eng", ignoreCase = true) == true } ?: newOptions.first()
+                    val autoSub = if (shouldAutoSelect && userPreferredSubtitleLanguage.lowercase() != "off") {
+                        newOptions.firstOrNull { shouldAutoSelectSubtitle(it.language) }
                     } else null
 
                     _uiState.update { state ->

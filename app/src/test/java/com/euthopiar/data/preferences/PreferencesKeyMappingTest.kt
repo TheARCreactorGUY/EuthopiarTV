@@ -24,6 +24,9 @@ class PreferencesKeyMappingTest {
     @Before
     fun setup() {
         context = ApplicationProvider.getApplicationContext()
+        val field = PreferencesRepository::class.java.getDeclaredField("instance")
+        field.isAccessible = true
+        field.set(null, null)
         repository = PreferencesRepository.getInstance(context)
     }
 
@@ -195,5 +198,45 @@ class PreferencesKeyMappingTest {
         val futurePrompt = now + 50000L
         val shouldResetSkew = futurePrompt == 0L || futurePrompt > now
         assertTrue(shouldResetSkew)
+    }
+
+    @Test
+    fun testArchitecturalPlaybackAndMultiRegionPreferencesRoundTrip() = runBlocking {
+        try {
+            assertEquals(com.euthopiar.ui.player.VideoDecoderMode.AUTO.prefValue, repository.playerDecoderMode.first())
+            assertEquals(com.euthopiar.ui.player.AudioDecoderMode.AUTO.prefValue, repository.audioDecoderMode.first())
+            assertEquals("en", repository.preferredAudioLanguage.first())
+            assertEquals("en", repository.preferredSubtitleLanguage.first())
+
+            repository.setPlayerDecoderMode(com.euthopiar.ui.player.VideoDecoderMode.SOFTWARE.prefValue)
+            repository.setAudioDecoderMode(com.euthopiar.ui.player.AudioDecoderMode.FFMPEG.prefValue)
+            repository.setPreferredAudioLanguage("hi")
+            repository.setPreferredSubtitleLanguage("es")
+
+            assertEquals(com.euthopiar.ui.player.VideoDecoderMode.SOFTWARE.prefValue, repository.playerDecoderMode.first())
+            assertEquals(com.euthopiar.ui.player.AudioDecoderMode.FFMPEG.prefValue, repository.audioDecoderMode.first())
+            assertEquals("hi", repository.preferredAudioLanguage.first())
+            assertEquals("es", repository.preferredSubtitleLanguage.first())
+
+            val presets = listOf(
+                com.euthopiar.core.model.ContentRegionPreset.INDIA_ALL,
+                com.euthopiar.core.model.ContentRegionPreset.SOUTH_KOREA
+            )
+            repository.setContentRegionPresets(presets)
+            assertEquals(presets, repository.contentRegionPresets.first())
+            assertEquals(com.euthopiar.core.model.ContentRegionPreset.INDIA_ALL, repository.contentRegionPreset.first())
+
+            repository.setReduceMotion(true)
+            assertTrue(PreferencesRepository.readReduceMotionSync(context))
+            repository.setReduceMotion(false)
+            assertFalse(PreferencesRepository.readReduceMotionSync(context))
+        } finally {
+            repository.setPlayerDecoderMode(com.euthopiar.ui.player.VideoDecoderMode.AUTO.prefValue)
+            repository.setAudioDecoderMode(com.euthopiar.ui.player.AudioDecoderMode.AUTO.prefValue)
+            repository.setPreferredAudioLanguage("en")
+            repository.setPreferredSubtitleLanguage("en")
+            repository.setContentRegionPresets(listOf(com.euthopiar.core.model.ContentRegionPreset.GLOBAL))
+            repository.setReduceMotion(false)
+        }
     }
 }

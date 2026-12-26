@@ -63,6 +63,15 @@ class PlaybackSettingsViewModel(application: Application) : AndroidViewModel(app
     private val _audioPassthrough = MutableStateFlow(false)
     val audioPassthrough: StateFlow<Boolean> = _audioPassthrough.asStateFlow()
 
+    private val _audioDecoderMode = MutableStateFlow(com.euthopiar.ui.player.AudioDecoderMode.AUTO)
+    val audioDecoderMode: StateFlow<com.euthopiar.ui.player.AudioDecoderMode> = _audioDecoderMode.asStateFlow()
+
+    private val _preferredAudioLanguage = MutableStateFlow("en")
+    val preferredAudioLanguage: StateFlow<String> = _preferredAudioLanguage.asStateFlow()
+
+    private val _preferredSubtitleLanguage = MutableStateFlow("en")
+    val preferredSubtitleLanguage: StateFlow<String> = _preferredSubtitleLanguage.asStateFlow()
+
     private val _p2pStreamsEnabled = MutableStateFlow(com.euthopiar.core.p2p.P2pSettingsRepository.isP2pEnabled())
     val p2pStreamsEnabled: StateFlow<Boolean> = _p2pStreamsEnabled.asStateFlow()
 
@@ -83,6 +92,13 @@ class PlaybackSettingsViewModel(application: Application) : AndroidViewModel(app
         viewModelScope.launch { prefs.hardwareAccelerationEnabled.collect { _hardwareAcceleration.value = it } }
         viewModelScope.launch { prefs.smartFailoverEnabled.collect { _smartFailover.value = it } }
         viewModelScope.launch { prefs.audioPassthroughEnabled.collect { _audioPassthrough.value = it } }
+        viewModelScope.launch {
+            prefs.audioDecoderMode.collect {
+                _audioDecoderMode.value = com.euthopiar.ui.player.AudioDecoderMode.fromPreference(it)
+            }
+        }
+        viewModelScope.launch { prefs.preferredAudioLanguage.collect { _preferredAudioLanguage.value = it } }
+        viewModelScope.launch { prefs.preferredSubtitleLanguage.collect { _preferredSubtitleLanguage.value = it } }
         viewModelScope.launch { prefs.p2pStreamsEnabled.collect { _p2pStreamsEnabled.value = it } }
     }
 
@@ -132,8 +148,9 @@ class PlaybackSettingsViewModel(application: Application) : AndroidViewModel(app
     }
 
     fun setSubtitleColor(color: String) {
-        _subtitleColor.value = color
-        viewModelScope.launch { prefs.setSubtitleColor(color) }
+        val clean = color.trim().uppercase()
+        _subtitleColor.value = clean
+        viewModelScope.launch { prefs.setSubtitleColor(clean) }
     }
 
     fun setSubtitleOutline(enabled: Boolean) {
@@ -166,6 +183,23 @@ class PlaybackSettingsViewModel(application: Application) : AndroidViewModel(app
         viewModelScope.launch { prefs.setAudioPassthroughEnabled(enabled) }
     }
 
+    fun setAudioDecoderMode(mode: com.euthopiar.ui.player.AudioDecoderMode) {
+        _audioDecoderMode.value = mode
+        viewModelScope.launch { prefs.setAudioDecoderMode(mode.prefValue) }
+    }
+
+    fun setPreferredAudioLanguage(code: String) {
+        val clean = code.trim().lowercase().ifBlank { "en" }
+        _preferredAudioLanguage.value = clean
+        viewModelScope.launch { prefs.setPreferredAudioLanguage(clean) }
+    }
+
+    fun setPreferredSubtitleLanguage(code: String) {
+        val clean = code.trim().lowercase().ifBlank { "en" }
+        _preferredSubtitleLanguage.value = clean
+        viewModelScope.launch { prefs.setPreferredSubtitleLanguage(clean) }
+    }
+
     fun setP2pStreamsEnabled(enabled: Boolean) {
         _p2pStreamsEnabled.value = enabled
         viewModelScope.launch {
@@ -178,12 +212,84 @@ class PlaybackSettingsViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
+    data class PlaybackSettingsSnapshot(
+        val defaultQuality: String,
+        val bufferSizeMb: Int,
+        val hardwareAcceleration: Boolean,
+        val smartFailover: Boolean,
+        val audioPassthrough: Boolean,
+        val audioDecoderMode: com.euthopiar.ui.player.AudioDecoderMode,
+        val preferredAudioLanguage: String,
+        val preferredSubtitleLanguage: String,
+        val p2pStreamsEnabled: Boolean,
+        val seekInterval: Int,
+        val autoPlayNext: Boolean,
+        val autoSkipIntro: Boolean,
+        val skipIntroDuration: Int,
+        val skipOutroDuration: Int,
+        val countdownDuration: Int,
+        val subtitleSize: Int,
+        val subtitleBgEnabled: Boolean,
+        val subtitleColor: String,
+        val subtitleOutline: Boolean,
+        val externalSubtitlesEnabled: Boolean
+    )
+
+    fun captureSnapshot(): PlaybackSettingsSnapshot = PlaybackSettingsSnapshot(
+        defaultQuality = _defaultQuality.value,
+        bufferSizeMb = _bufferSizeMb.value,
+        hardwareAcceleration = _hardwareAcceleration.value,
+        smartFailover = _smartFailover.value,
+        audioPassthrough = _audioPassthrough.value,
+        audioDecoderMode = _audioDecoderMode.value,
+        preferredAudioLanguage = _preferredAudioLanguage.value,
+        preferredSubtitleLanguage = _preferredSubtitleLanguage.value,
+        p2pStreamsEnabled = _p2pStreamsEnabled.value,
+        seekInterval = _seekInterval.value,
+        autoPlayNext = _autoPlayNext.value,
+        autoSkipIntro = _autoSkipIntro.value,
+        skipIntroDuration = _skipIntroDuration.value,
+        skipOutroDuration = _skipOutroDuration.value,
+        countdownDuration = _countdownDuration.value,
+        subtitleSize = _subtitleSize.value,
+        subtitleBgEnabled = _subtitleBgEnabled.value,
+        subtitleColor = _subtitleColor.value,
+        subtitleOutline = _subtitleOutline.value,
+        externalSubtitlesEnabled = _externalSubtitlesEnabled.value
+    )
+
+    fun restoreSnapshot(snapshot: PlaybackSettingsSnapshot) {
+        setDefaultQuality(snapshot.defaultQuality)
+        setBufferSizeMb(snapshot.bufferSizeMb)
+        setHardwareAcceleration(snapshot.hardwareAcceleration)
+        setSmartFailover(snapshot.smartFailover)
+        setAudioPassthrough(snapshot.audioPassthrough)
+        setAudioDecoderMode(snapshot.audioDecoderMode)
+        setPreferredAudioLanguage(snapshot.preferredAudioLanguage)
+        setPreferredSubtitleLanguage(snapshot.preferredSubtitleLanguage)
+        setP2pStreamsEnabled(snapshot.p2pStreamsEnabled)
+        setSeekInterval(snapshot.seekInterval)
+        setAutoPlayNext(snapshot.autoPlayNext)
+        setAutoSkipIntro(snapshot.autoSkipIntro)
+        setSkipIntroDuration(snapshot.skipIntroDuration)
+        setSkipOutroDuration(snapshot.skipOutroDuration)
+        setCountdownDuration(snapshot.countdownDuration)
+        setSubtitleSize(snapshot.subtitleSize)
+        setSubtitleColor(snapshot.subtitleColor)
+        setSubtitleBgEnabled(snapshot.subtitleBgEnabled)
+        setSubtitleOutline(snapshot.subtitleOutline)
+        setExternalSubtitlesEnabled(snapshot.externalSubtitlesEnabled)
+    }
+
     fun resetDefaults() {
         setDefaultQuality("Auto")
         setBufferSizeMb(50)
         setHardwareAcceleration(true)
         setSmartFailover(false)
         setAudioPassthrough(false)
+        setAudioDecoderMode(com.euthopiar.ui.player.AudioDecoderMode.AUTO)
+        setPreferredAudioLanguage("en")
+        setPreferredSubtitleLanguage("en")
         setP2pStreamsEnabled(true)
         setSeekInterval(10)
         setAutoPlayNext(true)
