@@ -173,11 +173,22 @@ class SequentialStreamManagerTest {
     @Test
     fun readAt_returnsNegativeOneImmediatelyWhenIsEofTrueWithoutContentLength() {
         val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val offlineClient = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                okhttp3.Response.Builder()
+                    .request(chain.request())
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(okhttp3.ResponseBody.create(null, ByteArray(0)))
+                    .build()
+            }
+            .build()
         val session = SequentialStreamSession(
             context = context,
             url = "https://cdn.example.com/video.mp4",
             headers = emptyMap(),
-            okHttpClient = okhttp3.OkHttpClient()
+            okHttpClient = offlineClient
         )
         try {
             // totalContentLength is -1L (chunked / unknown length stream)

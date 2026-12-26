@@ -41,9 +41,22 @@ class StreamingPlaybackRegressionTest {
         override fun close() {}
     }
 
+    private val sampleRawMpd = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT60S" minBufferTime="PT2S">
+          <Period id="0">
+            <AdaptationSet mimeType="video/mp4">
+              <Representation id="1" bandwidth="1500000" codecs="hev1.1.6.L93.B0" width="1920" height="1080">
+                <BaseURL>https://cdn.example.com/video.mp4?Policy=abc&Signature=xyz</BaseURL>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+    """.trimIndent()
+
     @Test
     fun testResponseHeaderOverridingDataSourceSanitizesDashManifestAndNormalizesCodecs() {
-        val rawMpd = java.io.File("c:/Euthopiar/scratch/orion_manifest.mpd").readText(Charsets.UTF_8)
+        val rawMpd = sampleRawMpd
         val dummyUri = Uri.parse("https://vidstuck.cc/backend/database/andromeda?ext=manifest.mpd")
         val fakeUpstream = FakeUpstreamDataSource(
             uri = dummyUri,
@@ -75,7 +88,7 @@ class StreamingPlaybackRegressionTest {
 
     @Test
     fun testDashManifestParserRawVsSanitized() {
-        val rawMpd = java.io.File("c:/Euthopiar/scratch/orion_manifest.mpd").readText(Charsets.UTF_8)
+        val rawMpd = sampleRawMpd
         val parser = androidx.media3.exoplayer.dash.manifest.DashManifestParser()
         val dummyUri = Uri.parse("https://vidstuck.cc/backend/database/andromeda?ext=manifest.mpd")
 
@@ -553,7 +566,25 @@ class StreamingPlaybackRegressionTest {
             )
         )
 
-        assertTrue("High-match 1080p HTTP stream should be prime candidate", vm.isPrimeCandidate(primeOpt, hasDebrid = false, prefHeight = 1080))
+        val primeOptEn = primeOpt.copy(
+            id = "prime_en",
+            label = "Fast 1080p English Direct HLS",
+            audioLanguages = listOf("en"),
+            streamSource = primeOpt.streamSource.copy(audioLanguages = listOf("en"))
+        )
+
+        assertTrue(
+            "High-match 1080p HTTP stream should be prime candidate when audio preference is auto",
+            vm.isPrimeCandidate(primeOpt, hasDebrid = false, prefHeight = 1080, preferredAudioLanguage = "auto")
+        )
+        assertFalse(
+            "Unlabeled 1080p HTTP stream should wait for readiness window when explicit language 'en' is preferred",
+            vm.isPrimeCandidate(primeOpt, hasDebrid = false, prefHeight = 1080, preferredAudioLanguage = "en")
+        )
+        assertTrue(
+            "English-labeled 1080p HTTP stream should be prime candidate when 'en' is preferred",
+            vm.isPrimeCandidate(primeOptEn, hasDebrid = false, prefHeight = 1080, preferredAudioLanguage = "en")
+        )
         assertFalse("Raw P2P without debrid should not be prime candidate for 0ms start", vm.isPrimeCandidate(rawP2pOpt, hasDebrid = false, prefHeight = 1080))
     }
 
